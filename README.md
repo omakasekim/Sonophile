@@ -69,7 +69,7 @@ deploy workflow builds and publishes to Pages on every push to `main`.
 
 - **CFL stability** — `fdtd.rs` clamps `dt = cfl·dx/(c·√2)`; a long-run unit test
   asserts the field never blows up.
-- **Enclosure/soundness** — 40 native unit tests cover geometry, air absorption,
+- **Enclosure/soundness** — 43 native unit tests cover geometry, air absorption,
   Sabine, ray decay, metrics, FFT, filters, binaural, WAV, and the full
   `synthesize` pipeline; `cargo test` passes.
 - **Frontend build** — `tsc --noEmit` + `vite build` succeed; the bundle emits the
