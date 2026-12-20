@@ -28,7 +28,7 @@ use wasm_bindgen::prelude::*;
 use fdtd::{Fdtd2D, FdtdConfig};
 use geom::Vec3;
 use material::{Material, N_BANDS, OCTAVE_BANDS_HZ};
-use metrics::{band_rt60_from_histogram, clarity, rt60_t20_t30_edt, schroeder_edc_db};
+use metrics::{band_rt60_from_histogram, clarity, decay_times};
 use modes::room_modes;
 use ray_tracer::{RayOptions, RayTraceResult};
 use rir::{synthesize_rir, RirBuffers, RirOptions, SPEED_OF_SOUND};
@@ -507,8 +507,7 @@ fn compute_metrics_json(
     sample_rate: f64,
 ) -> Value {
     let mono: Vec<f64> = rir.mono.iter().map(|&v| v as f64).collect();
-    let edc = schroeder_edc_db(&mono);
-    let (rt60_t30, rt60_t20, edt) = rt60_t20_t30_edt(&edc, sample_rate);
+    let (rt60_t30, rt60_t20, edt) = decay_times(&mono, sample_rate);
     let (c50, c80) = clarity(&mono, sample_rate);
     let direct_t = source.sub(listener).len() / SPEED_OF_SOUND;
     let itdg = refl.first().map(|r| (r.time - direct_t).max(0.0)).unwrap_or(0.0);
