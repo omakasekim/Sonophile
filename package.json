@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "build:wasm": "cd acoustic-core && wasm-pack build --target web --out-dir ../src/wasm --release",
-    "test": "node --test tests/"
+    "test": "node --test \"tests/*.test.ts\""
   },
   "devDependencies": {
     "typescript": "^5.6.0",
