@@ -77,8 +77,8 @@ impl Biquad {
 
 /// 4th-order Linkwitz–Riley low-pass (two cascaded 2nd-order Butterworth).
 pub fn lr4_lowpass_apply(buf: &mut [f64], fc: f64, sr: f64) {
-    let mut f1 = Biquad::lowpass(fc, sr, 0.7071);
-    let mut f2 = Biquad::lowpass(fc, sr, 0.7071);
+    let mut f1 = Biquad::lowpass(fc, sr, std::f64::consts::FRAC_1_SQRT_2);
+    let mut f2 = Biquad::lowpass(fc, sr, std::f64::consts::FRAC_1_SQRT_2);
     for s in buf.iter_mut() {
         *s = f2.process(f1.process(*s));
     }
@@ -86,8 +86,8 @@ pub fn lr4_lowpass_apply(buf: &mut [f64], fc: f64, sr: f64) {
 
 /// 4th-order Linkwitz–Riley high-pass.
 pub fn lr4_highpass_apply(buf: &mut [f64], fc: f64, sr: f64) {
-    let mut f1 = Biquad::highpass(fc, sr, 0.7071);
-    let mut f2 = Biquad::highpass(fc, sr, 0.7071);
+    let mut f1 = Biquad::highpass(fc, sr, std::f64::consts::FRAC_1_SQRT_2);
+    let mut f2 = Biquad::highpass(fc, sr, std::f64::consts::FRAC_1_SQRT_2);
     for s in buf.iter_mut() {
         *s = f2.process(f1.process(*s));
     }

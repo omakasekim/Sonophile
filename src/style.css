@@ -69,6 +69,19 @@ button.active {
   font-family: ui-monospace, SFMono-Regular, monospace;
 }
 
+#project-status {
+  font-size: 0.76rem;
+  color: #94a3b8;
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#project-status.error {
+  color: #f87171;
+}
+
 main {
   display: grid;
   grid-template-columns: 1fr 340px;

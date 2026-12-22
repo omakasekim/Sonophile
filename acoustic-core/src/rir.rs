@@ -80,19 +80,21 @@ fn binaural_params(az_deg: f64, sr: f64) -> (f64, f64, f64, f64) {
     }
 }
 
-/// Linear-interpolation fractional delay.
+/// Linear-interpolation fractional delay: `out[k] = buf[k − delay]`, so with
+/// `delay = i0 + frac` it blends `buf[k − i0]` and the *earlier* sample
+/// `buf[k − i0 − 1]`.
 fn apply_delay(buf: &[f64], delay_samples: f64) -> Vec<f64> {
     let n = buf.len();
-    let mut out = vec![0.0; n];
     let i0 = delay_samples.floor() as isize;
     let frac = delay_samples - i0 as f64;
-    for k in 0..n {
-        let idx = k as isize - i0;
-        let a = if idx >= 0 && (idx as usize) < n { buf[idx as usize] } else { 0.0 };
-        let b = if idx + 1 >= 0 && ((idx + 1) as usize) < n { buf[(idx + 1) as usize] } else { 0.0 };
-        out[k] = a + (b - a) * frac;
-    }
-    out
+    let at = |idx: isize| if idx >= 0 && (idx as usize) < n { buf[idx as usize] } else { 0.0 };
+    (0..n as isize)
+        .map(|k| {
+            let a = at(k - i0);
+            let b = at(k - i0 - 1);
+            a + (b - a) * frac
+        })
+        .collect()
 }
 
 /// Linear resampling.
@@ -297,6 +299,21 @@ mod tests {
         let d = apply_delay(&sig, 1.0);
         assert!((d[1] - 1.0).abs() < 1e-12);
         assert!((d[4] - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fractional_delay_moves_later_not_earlier() {
+        // A unit impulse at 10 delayed by 2.25 samples lands at 12.25: 0.75 at
+        // index 12 and 0.25 at index 13, centroid 12.25.
+        let mut sig = vec![0.0; 32];
+        sig[10] = 1.0;
+        let d = apply_delay(&sig, 2.25);
+        assert!((d[12] - 0.75).abs() < 1e-12, "d[12] = {}", d[12]);
+        assert!((d[13] - 0.25).abs() < 1e-12, "d[13] = {}", d[13]);
+        assert!(d[11].abs() < 1e-12, "d[11] = {}", d[11]);
+        let centroid: f64 = d.iter().enumerate().map(|(i, v)| i as f64 * v).sum::<f64>()
+            / d.iter().sum::<f64>();
+        assert!((centroid - 12.25).abs() < 1e-12, "centroid {centroid}");
     }
 
     #[test]

@@ -321,7 +321,7 @@ pub fn air_absorption_db_per_m(temp_c: f64, humidity: f64, band: usize) -> f64 {
     let alpha = 8.686
         * f
         * f
-        * (1.84e-11 * (101325.0 / 101325.0) * (t_k / 293.15).powf(0.5)
+        * (1.84e-11 * (t_k / 293.15).powf(0.5) // (pa/pr)⁻¹ = 1 at sea level
             + (t_k / 293.15).powf(-2.5)
                 * (0.01275 * (-2239.1 / t_k).exp() * (fr_o + f * f / fr_o).powi(-1)
                     + 0.1068 * (-3352.0 / t_k).exp() * (fr_n + f * f / fr_n).powi(-1)));

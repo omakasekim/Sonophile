@@ -5,6 +5,11 @@
 //! JSON strings and `Float32Array`s with the browser. All heavy work stays in
 //! the engine (called from a Web Worker), never on the audio/UI thread.
 
+// `Vec3::add`/`sub`/`neg`, `RoomSpec::default` and `WavFormat::from_str` are
+// the established inherent API, and the image-source builder takes its full
+// parameter set explicitly; renaming or bundling them would be API churn.
+#![allow(clippy::should_implement_trait, clippy::too_many_arguments, clippy::type_complexity)]
+
 pub mod fdtd;
 pub mod fft;
 pub mod filters;
@@ -642,7 +647,7 @@ pub fn room_modes_json(req_json: &str) -> String {
     let dims = v.get("dims").and_then(|x| x.as_array());
     let (lx, ly, lz) = match dims {
         Some(a) => (
-            a.get(0).and_then(|x| x.as_f64()).unwrap_or(5.0),
+            a.first().and_then(|x| x.as_f64()).unwrap_or(5.0),
             a.get(1).and_then(|x| x.as_f64()).unwrap_or(4.0),
             a.get(2).and_then(|x| x.as_f64()).unwrap_or(2.7),
         ),
@@ -722,10 +727,10 @@ mod tests {
         build_room(&req.to_string());
         let er = early_reflections(r#"{"source":{"x":0,"y":0,"z":1.2},"listener":{"x":2,"y":1,"z":1.2},"max_order":2}"#);
         let er_v: Value = serde_json::from_str(&er).unwrap();
-        assert!(er_v["reflections"].as_array().unwrap().len() > 0);
+        assert!(!er_v["reflections"].as_array().unwrap().is_empty());
         let tr = trace_rays(r#"{"ray_count":500,"max_bounces":5,"max_time":0.5,"n_bins":64}"#);
         let tr_v: Value = serde_json::from_str(&tr).unwrap();
-        assert!(tr_v["histogram"].as_array().unwrap().len() > 0);
+        assert!(!tr_v["histogram"].as_array().unwrap().is_empty());
     }
 
     #[test]

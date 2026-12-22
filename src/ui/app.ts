@@ -273,10 +273,21 @@ function renderAdvisor(m: MetricsReport): void {
 }
 
 function populateMaterials(): void {
+  // Names can come from a loaded file or share link: set them as text, never
+  // as HTML.
   const names = store.state.materials.map((m) => m.name);
   for (const id of ['mat-wall', 'mat-floor', 'mat-ceiling']) {
-    const sel = $(id);
-    sel.innerHTML = names.map((n, i) => `<option value="${i}">${n}</option>`).join('');
+    const sel = $<HTMLSelectElement>(id);
+    const current = Array.from(sel.options, (o) => o.textContent);
+    if (current.length === names.length && current.every((n, i) => n === names[i])) continue;
+    sel.replaceChildren(
+      ...names.map((n, i) => {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = n;
+        return opt;
+      }),
+    );
   }
   $<HTMLSelectElement>('mat-wall').value = String(store.state.room.wall_material);
   $<HTMLSelectElement>('mat-floor').value = String(store.state.room.floor_material);
@@ -328,6 +339,14 @@ function bindUI(): void {
     $<HTMLInputElement>('lst-x').value = String(s.listener.x);
     $<HTMLInputElement>('lst-y').value = String(s.listener.y);
     $<HTMLInputElement>('room-w').value = String(s.room.floorplan[1].x - s.room.floorplan[0].x);
+    $<HTMLInputElement>('room-d').value = String(s.room.floorplan[2].y - s.room.floorplan[0].y);
+    $<HTMLInputElement>('room-h').value = String(s.room.height);
+    $<HTMLSelectElement>('directivity').value = s.directivity;
+    populateMaterials();
+    $<HTMLInputElement>('drywet').value = String(s.conv.wet);
+    $<HTMLInputElement>('predelay').value = String(s.conv.predelayMs);
+    $<HTMLInputElement>('damping').value = String(s.conv.damping);
+    $<HTMLInputElement>('width').value = String(s.conv.width);
   });
 
   const range = (id: string, fn: (v: number) => void) => {
@@ -370,10 +389,16 @@ function bindUI(): void {
     store.commit((s) => { s.directivity = (e.target as HTMLSelectElement).value; }));
 
   // Convolution params
-  range('drywet', (v) => audioEngine.setParams({ dry: 1 - v, wet: v }));
-  range('predelay', (v) => audioEngine.setParams({ predelayMs: v }));
-  range('damping', (v) => audioEngine.setParams({ damping: v }));
-  range('width', (v) => audioEngine.setParams({ width: v }));
+  // Kept in the store (without an undo step per slider tick) so that saved
+  // projects and share links carry them.
+  const convParam = (p: Partial<typeof store.state.conv>) => {
+    Object.assign(store.state.conv, p);
+    audioEngine.setParams(p);
+  };
+  range('drywet', (v) => convParam({ dry: 1 - v, wet: v }));
+  range('predelay', (v) => convParam({ predelayMs: v }));
+  range('damping', (v) => convParam({ damping: v }));
+  range('width', (v) => convParam({ width: v }));
 
   // Audio FX Rack
   range('fx-eq-low', (v) => audioEngine.setFx({ eqLowDb: v }));
@@ -386,7 +411,7 @@ function bindUI(): void {
   range('fx-warmth', (v) => audioEngine.setFx({ warmth: v }));
 
   // Push initial FX rack values
-  audioEngine.setParams({ dry: 0.45, wet: 0.55, width: 1.15 });
+  audioEngine.setParams(store.state.conv);
   audioEngine.setFx({ delayMix: 0.15, delayTimeMs: 240, delayFeedback: 0.32, chorusDepth: 0.2, warmth: 0.15 });
 
   // FDTD live controls
@@ -432,6 +457,40 @@ function bindUI(): void {
     a.click();
   });
 
+  // Project files and share links.
+  $('btn-save').addEventListener('click', () => {
+    const blob = new Blob([store.toJSON()], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'sonophile-project.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 0);
+  });
+  $('btn-open').addEventListener('click', () => $<HTMLInputElement>('project-file').click());
+  $<HTMLInputElement>('project-file').addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    const res = store.fromJSON(await file.text());
+    if (res.ok) {
+      projectStatus(`Opened ${file.name}`);
+      await afterProjectLoad();
+    } else {
+      projectStatus(`Could not open ${file.name}: ${res.error}`, true);
+    }
+  });
+  $('btn-share').addEventListener('click', async () => {
+    const link = store.toURL();
+    history.replaceState(null, '', link);
+    try {
+      await navigator.clipboard.writeText(link);
+      projectStatus('Share link copied');
+    } catch {
+      projectStatus('Share link is in the address bar');
+    }
+  });
+
   $('btn-snapshot-a').addEventListener('click', () => store.captureSnapshot('A'));
   $('btn-snapshot-b').addEventListener('click', () => store.captureSnapshot('B'));
   $('btn-compare').addEventListener('click', async () => {
@@ -453,9 +512,25 @@ function bindUI(): void {
   window.addEventListener('resize', () => resizeCanvas());
 }
 
+function projectStatus(text: string, error = false): void {
+  const el = $('project-status');
+  el.textContent = text;
+  el.classList.toggle('error', error);
+}
+
+/** Push a freshly loaded project into the audio engine and recompute. */
+async function afterProjectLoad(): Promise<void> {
+  audioEngine.setParams(store.state.conv);
+  await compute(false);
+}
+
 export async function initApp(): Promise<void> {
   resizeCanvas();
   populateMaterials();
+  // A share link replaces the default project before anything is computed.
+  const shared = store.fromURL();
+  if (shared && !shared.ok) projectStatus(`Share link ignored: ${shared.error}`, true);
+  else if (shared) projectStatus('Loaded shared project');
   bindUI();
   startRenderLoop();
   // Auto-compute initial RIR & launch FDTD wave field immediately on startup.

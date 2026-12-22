@@ -284,10 +284,10 @@ pub fn directivity_gain(pattern: &str, dir: Vec3, forward: Vec3) -> f64 {
     }
 }
 
-/// Refract/transmit is intentionally excluded: transmission is modelled as
-/// per-band energy leakage (a ray continues through the partition attenuated)
-/// rather than Snell refraction, which is the standard simplification for room
-/// acoustics thin partitions.
+// Refract/transmit is intentionally excluded: transmission is modelled as
+// per-band energy leakage (a ray continues through the partition attenuated)
+// rather than Snell refraction, which is the standard simplification for room
+// acoustics thin partitions.
 
 #[cfg(test)]
 mod tests {

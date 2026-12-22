@@ -32,7 +32,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Test acoustic core (native)
@@ -45,6 +45,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Test project and share-link validation
+        run: npm test
 
       - name: Build frontend
         run: npm run build

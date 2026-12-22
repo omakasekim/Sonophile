@@ -153,8 +153,8 @@ pub fn early_reflections(
         }
         let first_leg_dir = reflection_points[0].sub(source).normalized();
         let dg = crate::geom::directivity_gain(directivity, first_leg_dir, Vec3::new(1.0, 0.0, 0.0));
-        for b in 0..7 {
-            amp[b] *= dg;
+        for a in amp.iter_mut() {
+            *a *= dg;
         }
         let dir = images[images.len() - 1].sub(listener).normalized();
         out.push(EarlyReflection {

@@ -72,7 +72,7 @@ impl Material {
 
 /// Index of the octave band containing `freq` (clamped to the valid range).
 pub fn band_index_for_freq(freq: f64) -> usize {
-    let f = freq.max(OCTAVE_BANDS_HZ[0]).min(OCTAVE_BANDS_HZ[N_BANDS - 1]);
+    let f = freq.clamp(OCTAVE_BANDS_HZ[0], OCTAVE_BANDS_HZ[N_BANDS - 1]);
     // log2 distance to the closest band centre.
     let mut best = 0;
     let mut best_d = f64::INFINITY;

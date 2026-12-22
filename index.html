@@ -26,12 +26,17 @@
           <button id="btn-stop" title="Stop audio playback">Stop</button>
           <button id="btn-mic" title="Toggle live microphone">Mic</button>
           <button id="btn-export" title="Export RIR as WAV">Export WAV</button>
+          <button id="btn-save" title="Download the project as JSON">Save</button>
+          <button id="btn-open" title="Open a saved project JSON">Open</button>
+          <input id="project-file" type="file" accept="application/json,.json" hidden />
+          <button id="btn-share" title="Copy a link that reopens this project">Share</button>
           <button id="btn-snapshot-a">Snap A</button>
           <button id="btn-snapshot-b">Snap B</button>
           <button id="btn-compare">A/B</button>
           <button id="btn-undo">Undo</button>
           <button id="btn-redo">Redo</button>
         </div>
+        <div class="toolbar-group" id="project-status" role="status"></div>
         <div class="toolbar-group" id="isolation-badge">initializing…</div>
       </header>
 

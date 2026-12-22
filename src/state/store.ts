@@ -2,6 +2,8 @@
 // persistence for room blueprints and the full project.
 
 import type { Material, RoomSpec, Vec3 } from '../physics/client';
+import { decodeShare, encodeShare, parseProject } from './validate.ts';
+import type { ValidationResult } from './validate.ts';
 
 export interface ConvState {
   dry: number;
@@ -58,7 +60,7 @@ export function defaultState(): ProjectState {
     source: { x: 0, y: 0, z: 1.2 },
     listener: { x: 2, y: 1, z: 1.2 },
     directivity: 'omnidirectional',
-    conv: { dry: 0.5, wet: 0.5, predelayMs: 0, damping: 0.5, width: 1 },
+    conv: { dry: 0.45, wet: 0.55, predelayMs: 0, damping: 0.5, width: 1.15 },
   };
 }
 
@@ -125,35 +127,37 @@ export class Store {
     return JSON.stringify(this.state, null, 2);
   }
 
-  fromJSON(text: string): boolean {
-    try {
-      const parsed = JSON.parse(text) as ProjectState;
-      if (!parsed.room || !Array.isArray(parsed.room.floorplan)) return false;
-      this.setState(parsed);
-      return true;
-    } catch {
-      return false;
-    }
+  /** Load project JSON from a file. Invalid input leaves the state untouched. */
+  fromJSON(text: string): ValidationResult {
+    const res = parseProject(text, this.state.conv);
+    if (res.ok) this.replace(res.state);
+    return res;
   }
 
+  /** Replace the whole project as one undoable step. */
+  private replace(next: ProjectState): void {
+    this.commit((s) => Object.assign(s, next));
+  }
+
+  /** Share link carrying the project in the URL fragment (never sent to a server). */
   toURL(): string {
-    const json = JSON.stringify(this.state);
-    const b64 = btoa(unescape(encodeURIComponent(json)));
     const url = new URL(location.href);
-    url.searchParams.set('state', b64);
+    url.search = '';
+    url.hash = `state=${encodeShare(JSON.stringify(this.state))}`;
     return url.toString();
   }
 
-  fromURL(): boolean {
-    const params = new URLSearchParams(location.search);
-    const b64 = params.get('state');
-    if (!b64) return false;
-    try {
-      const json = decodeURIComponent(escape(atob(b64)));
-      return this.fromJSON(json);
-    } catch {
-      return false;
-    }
+  /**
+   * Load a project from `#state=` (or a legacy `?state=`) in the current URL.
+   * Returns `null` when the URL carries no project.
+   */
+  fromURL(): ValidationResult | null {
+    const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const b64 = hash.get('state') ?? new URLSearchParams(location.search).get('state');
+    if (b64 === null) return null;
+    const json = decodeShare(b64);
+    if (json === null) return { ok: false, error: 'share link: not valid base64 UTF-8' };
+    return this.fromJSON(json);
   }
 }
 

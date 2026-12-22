@@ -53,7 +53,7 @@ fn nearest_hit(ray: &Ray, surfaces: &[Surface]) -> Option<(usize, crate::geom::H
     let mut best: Option<(usize, crate::geom::Hit)> = None;
     for (i, s) in surfaces.iter().enumerate() {
         if let Some(h) = s.intersect(ray, false) {
-            if best.map_or(true, |(_, b)| h.t < b.t) {
+            if best.is_none_or(|(_, b)| h.t < b.t) {
                 best = Some((i, h));
             }
         }

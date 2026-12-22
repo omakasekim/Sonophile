@@ -260,9 +260,9 @@ mod tests {
             }
         }
         let rt = band_rt60_from_histogram(&hist, 0.002);
-        for b in 0..7 {
+        for (b, &got) in rt.iter().enumerate().take(7) {
             let expect = 0.3 + b as f64 * 0.2;
-            assert!((rt[b] - expect).abs() < 0.12, "band {b}: {} vs {expect}", rt[b]);
+            assert!((got - expect).abs() < 0.12, "band {b}: {got} vs {expect}");
         }
     }
 }

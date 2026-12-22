@@ -27,7 +27,8 @@ src/
   audio/convolution-processor.js   uniform partitioned FFT convolution worklet
   audio/engine.ts         AudioContext, worklet, mic, stem playback
   audio/stems.ts          procedural test signals (impulse/sweep/noise/drum/chord/voice)
-  state/store.ts          undo/redo, A/B snapshots, JSON + URL persistence
+  state/store.ts          undo/redo, A/B snapshots, JSON + share-link persistence
+  state/validate.ts       validation of opened projects and share links
   render/viewport.ts      2-D floorplan + extruded 3-D + FDTD/ray/early overlays
   ui/app.ts               diagnostics UI + acoustic-treatment advisor
   coi.ts + public/coi-serviceworker.js   cross-origin isolation (safe fallback)
@@ -47,6 +48,7 @@ cd ..
 npm install
 npm run dev          # local dev server
 npm run build        # production bundle → dist/
+npm test             # project / share-link validation tests (Node 22.18+)
 ```
 
 ## How to use
@@ -54,7 +56,14 @@ npm run build        # production bundle → dist/
 1. **Design the room**: Load a preset floorplan or draw/edit walls, apertures, and acoustic materials (octave-band absorption/scattering).
 2. **Place source & listener**: Drag the sound source and listener/head orientation in the 2-D/3-D viewport.
 3. **Simulate & inspect**: View the live FDTD wave-field, specular image-source reflections, stochastic rays, and room metrics (`RT60`, `EDT`, `C50`/`C80`, `ITDG`).
-4. **Auralize**: Choose a test stem (impulse, sweep, drum, chord, voice) or live microphone input to hear real-time partitioned FFT convolution through the synthesized Room Impulse Response (RIR), or export the RIR as WAV.
+4. **Save and share**: **Save** downloads the project (room, materials, source,
+   listener, directivity and convolution settings) as JSON, **Open** loads one
+   back, and **Share** puts the project in the page URL after `#state=` and
+   copies the link. The fragment never reaches a server. Opened files and links
+   are validated first (shape, finite in-range numbers, valid material indices,
+   at most 64 floorplan points, 256 KB); anything else is rejected with the
+   reason and the current project is kept.
+5. **Auralize**: Choose a test stem (impulse, sweep, drum, chord, voice) or live microphone input to hear real-time partitioned FFT convolution through the synthesized Room Impulse Response (RIR), or export the RIR as WAV.
 
 ## GitHub Pages
 
@@ -69,11 +78,11 @@ deploy workflow builds and publishes to Pages on every push to `main`.
 
 - **CFL stability** — `fdtd.rs` clamps `dt = cfl·dx/(c·√2)`; a long-run unit test
   asserts the field never blows up.
-- **Enclosure/soundness** — 43 native unit tests cover geometry, air absorption,
+- **Enclosure/soundness** — 44 native unit tests cover geometry, air absorption,
   Sabine, ray decay, metrics, FFT, filters, binaural, WAV, and the full
   `synthesize` pipeline; `cargo test` passes.
 - **Frontend build** — `tsc --noEmit` + `vite build` succeed; the bundle emits the
-  WASM (377 KB), worker and worklet as relative-path assets.
+  WASM (about 290 KB), worker and worklet as relative-path assets.
 - **Edge cases** — degenerate floorplans rejected, zero/empty absorption yields
   infinite RT60 (guarded to a fallback), division-by-zero avoided, out-of-domain
   `ln`/`sqrt` clamped.
