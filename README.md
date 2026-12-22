@@ -27,7 +27,8 @@ src/
   audio/convolution-processor.js   uniform partitioned FFT convolution worklet
   audio/engine.ts         AudioContext, worklet, mic, stem playback
   audio/stems.ts          procedural test signals (impulse/sweep/noise/drum/chord/voice)
-  state/store.ts          undo/redo, A/B snapshots, JSON + share-link persistence
+  state/store.ts          undo/redo (one step per drag), A/B snapshots, JSON + share-link persistence
+  state/geometry.ts       footprint bounding box + proportional polygon resize
   state/validate.ts       validation of opened projects and share links
   render/viewport.ts      2-D floorplan + extruded 3-D + FDTD/ray/early overlays
   ui/app.ts               diagnostics UI + acoustic-treatment advisor
@@ -48,12 +49,12 @@ cd ..
 npm install
 npm run dev          # local dev server
 npm run build        # production bundle → dist/
-npm test             # project / share-link validation tests (Node 22.18+)
+npm test             # store, geometry and share-link validation tests (Node 22.18+)
 ```
 
 ## How to use
 
-1. **Design the room**: Load a preset floorplan or draw/edit walls, apertures, and acoustic materials (octave-band absorption/scattering).
+1. **Design the room**: Set the width, depth and height and pick wall, floor and ceiling materials (octave-band absorption/scattering). Polygon footprints and apertures come from project files or share links. For those, width and depth are the bounding box, and the sliders stretch the polygon proportionally. Every change can be undone (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z), and one slider drag is one step.
 2. **Place source & listener**: Drag the sound source and listener/head orientation in the 2-D/3-D viewport.
 3. **Simulate & inspect**: View the live FDTD wave-field, specular image-source reflections, stochastic rays, and room metrics (`RT60`, `EDT`, `C50`/`C80`, `ITDG`).
 4. **Save and share**: **Save** downloads the project (room, materials, source,

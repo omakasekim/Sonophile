@@ -5,7 +5,10 @@ import { physics } from '../physics/client';
 import type { MetricsReport, SimulationRequest } from '../physics/client';
 import { audioEngine } from '../audio/engine';
 import type { StemKind } from '../audio/stems';
-import { store } from '../state/store';
+import { convSync, store } from '../state/store';
+import type { ProjectState } from '../state/store';
+import { footprintBounds, resizeFootprint } from '../state/geometry';
+import type { Point2 } from '../state/geometry';
 import {
   fitBounds,
   renderAudioVisualizer,
@@ -70,7 +73,7 @@ function buildRequest(): SimulationRequest {
     listener: s.listener,
     image_order: 3,
     ray_count: 4000,
-    max_bounces: 24,
+    max_bounces: 200,
     max_time: 1.5,
     n_bins: 1024,
     temp_c: 20,
@@ -320,7 +323,7 @@ function bindCanvasDrag(): void {
     store.commit((s) => {
       if (dragging === 'source') { s.source.x = +cx.toFixed(2); s.source.y = +cy.toFixed(2); }
       else { s.listener.x = +cx.toFixed(2); s.listener.y = +cy.toFixed(2); }
-    });
+    }, { coalesce: `canvas-${dragging}` });
   });
   window.addEventListener('pointerup', () => {
     if (dragging === 'source' && fdtdRunning) {
@@ -329,7 +332,21 @@ function bindCanvasDrag(): void {
       void physics.fdtdExcite({ mode, freq, x: store.state.source.x, y: store.state.source.y });
     }
     dragging = null;
+    store.endGesture();
   });
+}
+
+/** Show a size on a slider, widening its range if a loaded room exceeds it. */
+function sizeSlider(id: string, size: number): void {
+  const el = $<HTMLInputElement>(id);
+  if (size > parseFloat(el.max)) el.max = String(Math.ceil(size));
+  if (size < parseFloat(el.min)) el.min = String(Math.floor(size * 10) / 10);
+  el.value = String(+size.toFixed(2));
+}
+
+function isAxisRect(p: readonly Point2[]): boolean {
+  const b = footprintBounds(p);
+  return p.every((q) => (q.x === b.minX || q.x === b.maxX) && (q.y === b.minY || q.y === b.maxY));
 }
 
 function bindUI(): void {
@@ -338,8 +355,13 @@ function bindUI(): void {
     $<HTMLInputElement>('src-y').value = String(s.source.y);
     $<HTMLInputElement>('lst-x').value = String(s.listener.x);
     $<HTMLInputElement>('lst-y').value = String(s.listener.y);
-    $<HTMLInputElement>('room-w').value = String(s.room.floorplan[1].x - s.room.floorplan[0].x);
-    $<HTMLInputElement>('room-d').value = String(s.room.floorplan[2].y - s.room.floorplan[0].y);
+    const fb = footprintBounds(s.room.floorplan);
+    sizeSlider('room-w', fb.width);
+    sizeSlider('room-d', fb.depth);
+    const n = s.room.floorplan.length;
+    $('room-size').textContent = n === 4 && isAxisRect(s.room.floorplan)
+      ? `${fb.width.toFixed(1)} × ${fb.depth.toFixed(1)} m`
+      : `${n}-sided room, bounding box ${fb.width.toFixed(1)} × ${fb.depth.toFixed(1)} m (scaled proportionally)`;
     $<HTMLInputElement>('room-h').value = String(s.room.height);
     $<HTMLSelectElement>('directivity').value = s.directivity;
     populateMaterials();
@@ -347,36 +369,31 @@ function bindUI(): void {
     $<HTMLInputElement>('predelay').value = String(s.conv.predelayMs);
     $<HTMLInputElement>('damping').value = String(s.conv.damping);
     $<HTMLInputElement>('width').value = String(s.conv.width);
+    $<HTMLButtonElement>('btn-undo').disabled = !store.canUndo();
+    $<HTMLButtonElement>('btn-redo').disabled = !store.canRedo();
   });
+  // Every state change (slider, undo/redo, A/B snapshot, opened file, share
+  // link) reaches the convolution engine through this one listener.
+  store.subscribe(convSync((c) => audioEngine.setParams(c)));
 
   const range = (id: string, fn: (v: number) => void) => {
     $(id).addEventListener('input', (e) => fn(parseFloat((e.target as HTMLInputElement).value)));
   };
+  // An undoable slider: one drag (all its input ticks) is one undo step.
+  const field = (id: string, mutate: (s: ProjectState, v: number) => void) => {
+    range(id, (v) => store.commit((s) => mutate(s, v), { coalesce: id }));
+    $(id).addEventListener('change', () => store.endGesture());
+  };
 
-  range('src-x', (v) => store.commit((s) => { s.source.x = v; }));
-  range('src-y', (v) => store.commit((s) => { s.source.y = v; }));
-  range('lst-x', (v) => store.commit((s) => { s.listener.x = v; }));
-  range('lst-y', (v) => store.commit((s) => { s.listener.y = v; }));
+  field('src-x', (s, v) => { s.source.x = v; });
+  field('src-y', (s, v) => { s.source.y = v; });
+  field('lst-x', (s, v) => { s.listener.x = v; });
+  field('lst-y', (s, v) => { s.listener.y = v; });
 
-  range('room-w', (v) => {
-    store.commit((s) => {
-      const d = s.room.floorplan[2].y - s.room.floorplan[0].y;
-      s.room.floorplan = [
-        { x: -v / 2, y: -d / 2 }, { x: v / 2, y: -d / 2 },
-        { x: v / 2, y: d / 2 }, { x: -v / 2, y: d / 2 },
-      ];
-    });
-  });
-  range('room-d', (v) => {
-    store.commit((s) => {
-      const w = s.room.floorplan[1].x - s.room.floorplan[0].x;
-      s.room.floorplan = [
-        { x: -w / 2, y: -v / 2 }, { x: w / 2, y: -v / 2 },
-        { x: w / 2, y: v / 2 }, { x: -w / 2, y: v / 2 },
-      ];
-    });
-  });
-  range('room-h', (v) => store.commit((s) => { s.room.height = v; }));
+  // Width/depth set the bounding box; any polygon is stretched about its centre.
+  field('room-w', (s, v) => { s.room.floorplan = resizeFootprint(s.room.floorplan, 'width', v); });
+  field('room-d', (s, v) => { s.room.floorplan = resizeFootprint(s.room.floorplan, 'depth', v); });
+  field('room-h', (s, v) => { s.room.height = v; });
 
   $<HTMLSelectElement>('mat-wall').addEventListener('change', (e) =>
     store.commit((s) => { s.room.wall_material = parseInt((e.target as HTMLSelectElement).value); }));
@@ -388,17 +405,12 @@ function bindUI(): void {
   $('directivity').addEventListener('change', (e) =>
     store.commit((s) => { s.directivity = (e.target as HTMLSelectElement).value; }));
 
-  // Convolution params
-  // Kept in the store (without an undo step per slider tick) so that saved
-  // projects and share links carry them.
-  const convParam = (p: Partial<typeof store.state.conv>) => {
-    Object.assign(store.state.conv, p);
-    audioEngine.setParams(p);
-  };
-  range('drywet', (v) => convParam({ dry: 1 - v, wet: v }));
-  range('predelay', (v) => convParam({ predelayMs: v }));
-  range('damping', (v) => convParam({ damping: v }));
-  range('width', (v) => convParam({ width: v }));
+  // Convolution params: undoable like everything else; the convSync listener
+  // above forwards them to the engine.
+  field('drywet', (s, v) => { s.conv.dry = 1 - v; s.conv.wet = v; });
+  field('predelay', (s, v) => { s.conv.predelayMs = v; });
+  field('damping', (s, v) => { s.conv.damping = v; });
+  field('width', (s, v) => { s.conv.width = v; });
 
   // Audio FX Rack
   range('fx-eq-low', (v) => audioEngine.setFx({ eqLowDb: v }));
@@ -411,7 +423,6 @@ function bindUI(): void {
   range('fx-warmth', (v) => audioEngine.setFx({ warmth: v }));
 
   // Push initial FX rack values
-  audioEngine.setParams(store.state.conv);
   audioEngine.setFx({ delayMix: 0.15, delayTimeMs: 240, delayFeedback: 0.32, chorusDepth: 0.2, warmth: 0.15 });
 
   // FDTD live controls
@@ -501,6 +512,15 @@ function bindUI(): void {
   });
   $('btn-undo').addEventListener('click', () => store.undo());
   $('btn-redo').addEventListener('click', () => store.redo());
+  // Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z or Ctrl+Y redoes (not while typing).
+  window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range'))) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); store.undo(); }
+    else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); store.redo(); }
+  });
 
   $('overlay').addEventListener('change', async () => {
     stopFdtd();
@@ -520,7 +540,6 @@ function projectStatus(text: string, error = false): void {
 
 /** Push a freshly loaded project into the audio engine and recompute. */
 async function afterProjectLoad(): Promise<void> {
-  audioEngine.setParams(store.state.conv);
   await compute(false);
 }
 

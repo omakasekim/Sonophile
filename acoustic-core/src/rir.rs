@@ -136,6 +136,80 @@ fn add_lp_impulse(buf: &mut [f64], sr: f64, t: f64, amp: f64, fc: f64) {
     }
 }
 
+/// Condition the FDTD probe recording for the crossover.
+///
+/// The grid's point source is added inside the leapfrog update, so it acts as
+/// a volume-acceleration kick: in a closed room the uniform (0 Hz) mode then
+/// ramps up for the whole recording. Raw, that ramp carried more energy than
+/// the direct sound and reflections together and ended in a hard cut at
+/// `modal_duration`. So the recording is
+/// 1. high-passed at 20 Hz (LR4: four zeros at DC remove the ramp),
+/// 2. given the room's low-band decay: the 2-D grid has near-rigid walls and
+///    no floor or ceiling, so on its own it rings for seconds; it supplies the
+///    modal structure, the ray-traced 125/250 Hz RT60 supplies the decay rate,
+/// 3. faded out over its last quarter with a raised cosine (no click), and
+/// 4. scaled so its energy below the crossover equals that of the geometric
+///    (image-source + tail) response below the crossover over the same
+///    window, which the crossover then replaces with the wave-based band.
+///
+/// Returns the conditioned band and the complementary fade-in weight with
+/// which the geometric late tail takes over the low band after the
+/// recording ends (so the low end still decays at the room's RT60).
+#[allow(clippy::too_many_arguments)]
+fn modal_low_band(
+    fdtd_low: &[f64],
+    fdtd_dt: f64,
+    early: &[f64],
+    late: &[f64],
+    crossover: f64,
+    rt_low: f64,
+    sr: f64,
+    n: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let src_rate = 1.0 / fdtd_dt.max(1e-9);
+    let len = ((fdtd_low.len() as f64 / src_rate) * sr).round().clamp(0.0, n as f64) as usize;
+    let mut modal = resample_linear(fdtd_low, src_rate, sr, n);
+    if len < 2 {
+        return (vec![0.0; n], vec![1.0; n]);
+    }
+    for v in modal[len..].iter_mut() {
+        *v = 0.0;
+    }
+    lr4_highpass_apply(&mut modal, 20.0, sr);
+    let decay = 6.9078 / rt_low.max(0.05); // ln(1000): amplitude down 60 dB per RT60
+    for (i, v) in modal[..len].iter_mut().enumerate() {
+        *v *= (-decay * i as f64 / sr).exp();
+    }
+    let fade = (len / 4).max(1);
+    let mut takeover = vec![0.0; n];
+    for (k, v) in modal[len - fade..len].iter_mut().enumerate() {
+        let x = (k as f64 + 0.5) / fade as f64;
+        let w = 0.5 * (1.0 + (std::f64::consts::PI * x).cos());
+        *v *= w;
+        takeover[len - fade + k] = (1.0 - w * w).sqrt();
+    }
+    for t in takeover[len..].iter_mut() {
+        *t = 1.0;
+    }
+    for v in modal[len..].iter_mut() {
+        *v = 0.0;
+    }
+    // Compare like with like: low-band energy over the recording window only.
+    let low_energy = |sig: &[f64]| -> f64 {
+        let mut s = sig[..len].to_vec();
+        lr4_lowpass_apply(&mut s, crossover, sr);
+        s.iter().map(|v| v * v).sum()
+    };
+    let geo: Vec<f64> = early.iter().zip(late).map(|(a, b)| a + b).collect();
+    let target = low_energy(&geo);
+    let have = low_energy(&modal);
+    let k = if have > 1e-30 && target.is_finite() { (target / have).sqrt() } else { 0.0 };
+    for v in modal.iter_mut() {
+        *v *= k;
+    }
+    (modal, takeover)
+}
+
 /// Synthesize the RIR from the three hybrid components.
 ///
 /// * `early`: exact specular arrivals from the image-source solver.
@@ -214,7 +288,11 @@ pub fn synthesize_rir(
     }
 
     // --- Modal (FDTD) low band ---
-    let modal = resample_linear(fdtd_low, 1.0 / fdtd_dt.max(1e-9), sr, n);
+    let rt_low = {
+        let rts: Vec<f64> = band_rt[..2].iter().copied().filter(|r| r.is_finite() && *r > 0.01).collect();
+        if rts.is_empty() { fallback_rt } else { rts.iter().sum::<f64>() / rts.len() as f64 }
+    };
+    let (modal, takeover) = modal_low_band(fdtd_low, fdtd_dt, &early_mono, &late_a, opts.crossover_freq, rt_low, sr, n);
 
     // --- Crossover combine ---
     let combine = |early: &mut [f64], late: &[f64], low: &[f64]| -> Vec<f64> {
@@ -222,7 +300,8 @@ pub fn synthesize_rir(
         for i in 0..n {
             high[i] = early[i] + late[i];
         }
-        let mut low = low.to_vec();
+        // Wave-based band first, then the geometric tail's low end.
+        let mut low: Vec<f64> = (0..n).map(|i| low[i] + late[i] * takeover[i]).collect();
         lr4_highpass_apply(&mut high, opts.crossover_freq, sr);
         lr4_lowpass_apply(&mut low, opts.crossover_freq, sr);
         for i in 0..n {

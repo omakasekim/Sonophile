@@ -213,3 +213,9 @@ main {
   main { grid-template-columns: 1fr; }
   #viewport { height: 380px; }
 }
+
+.readout {
+  font-size: 0.76rem;
+  opacity: 0.75;
+  margin: 2px 0 6px;
+}

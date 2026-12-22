@@ -114,16 +114,18 @@ pub fn trace_rays(
                 break;
             }
 
-            // Air absorption + geometric spreading.
-            let spread = 1.0 / (1.0 + (time * 343.0).powi(2));
+            // Air absorption along the leg.
             for b in 0..7 {
                 energy[b] *= 10.0_f64.powf(-air[b] * d / 10.0);
             }
 
-            // Deposit bounced energy into the histogram.
+            // Deposit the ray's remaining energy: the histogram is the decay
+            // of the room's total sound energy. Spreading is already carried
+            // by the ray density; an extra 1/(ct)^2 factor here used to steepen
+            // the decay and roughly halve every band RT60.
             let bin = ((time / bin_duration) as usize).min(hist.len() - 1);
             for b in 0..7 {
-                hist[bin][b] += energy[b] * spread;
+                hist[bin][b] += energy[b];
             }
 
             // Path recording (for visualization).
@@ -195,5 +197,21 @@ mod tests {
         let early: f64 = res.histogram[..20].iter().map(|b| b[3]).sum();
         let late: f64 = res.histogram[80..].iter().map(|b| b[3]).sum();
         assert!(early > late);
+    }
+
+    #[test]
+    fn histogram_decay_matches_eyring_in_a_uniform_shoebox() {
+        // 5 x 4 x 2.7 m, every surface alpha = 0.2, half diffuse: the diffuse
+        // field decays at Eyring's rate, RT = 0.161 V / (-S ln(1 - alpha)).
+        let spec = RoomSpec::default();
+        let room = RoomGeometry::build(&spec);
+        let m = Material { name: "uniform".into(), absorption: [0.2; 7], scattering: [0.5; 7], transmission: [0.0; 7] };
+        let mats = vec![m; 16];
+        let opts = RayOptions { ray_count: 4000, max_bounces: 200, max_time: 1.5, n_bins: 750, ..Default::default() };
+        let res = trace_rays(&room, Vec3::new(0.3, -0.2, 1.2), &mats, &opts);
+        let rt = crate::metrics::band_rt60_from_histogram(&res.histogram, res.bin_duration);
+        let (v, s) = (5.0 * 4.0 * 2.7, 2.0 * (5.0 * 4.0 + 5.0 * 2.7 + 4.0 * 2.7));
+        let eyring = 0.161 * v / (-s * (1.0_f64 - 0.2).ln());
+        assert!((rt[0] - eyring).abs() < 0.15 * eyring, "125 Hz RT {} vs Eyring {eyring}", rt[0]);
     }
 }

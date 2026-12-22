@@ -743,3 +743,91 @@ mod tests {
         fdtd_reset();
     }
 }
+#[cfg(test)]
+mod rir_balance_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The engine is global; keep these tests from interleaving.
+    static ENGINE: Mutex<()> = Mutex::new(());
+
+    /// The web app's default project: 5 x 4 x 2.7 m, drywall walls and
+    /// ceiling, hardwood floor, source at the centre, listener 2.24 m away.
+    fn app_default(modal_duration: f64) -> (Value, Vec<f32>) {
+        let _guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        let mats = vec![material::preset("drywall"), material::preset("hardwood")];
+        let mut room = RoomSpec::default();
+        room.wall_material = 0;
+        room.ceiling_material = 0;
+        room.floor_material = 1;
+        let req = json!({
+            "room": room, "materials": mats,
+            "source": {"x": 0.0, "y": 0.0, "z": 1.2}, "listener": {"x": 2.0, "y": 1.0, "z": 1.2},
+            "image_order": 3, "ray_count": 4000, "max_bounces": 200, "max_time": 1.5, "n_bins": 1024,
+            "seed": 0x5eed5eed_u64, "sample_rate": 48000.0, "decay_length": 2.0,
+            "crossover_freq": 300.0, "modal_duration": modal_duration,
+        });
+        build_room(&json!({"room": req["room"], "materials": req["materials"]}).to_string());
+        let out = synthesize(&req.to_string());
+        (serde_json::from_str(&out).unwrap(), rir_mono())
+    }
+
+    fn window_db(h: &[f32], t0: f64, t1: f64) -> f64 {
+        let (a, b) = ((t0 * 48_000.0) as usize, ((t1 * 48_000.0) as usize).min(h.len()));
+        10.0 * h[a..b].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().max(1e-30).log10()
+    }
+
+    #[test]
+    fn default_room_metrics_agree_with_each_other_and_with_sabine() {
+        let (m, _) = app_default(0.35);
+        let f = |k: &str| m[k].as_f64().unwrap();
+        let (t30, edt, c50) = (f("rt60_t30"), f("edt"), f("c50"));
+        let band = |k: &str, i: usize| m[k][i].as_f64().unwrap();
+        // Ray-traced 500 Hz / 1 kHz decay vs Sabine (air absorption is small there).
+        for i in [2, 3] {
+            let (rt, sab) = (band("band_rt60", i), band("sabine_rt60", i));
+            assert!((rt - sab).abs() < 0.25 * sab, "band {i}: ray RT {rt} vs Sabine {sab}");
+        }
+        // The broadband RIR decays consistently: EDT and T30 within a factor of
+        // two (it was EDT 3.38 s vs T30 0.19 s), T30 near the band values, and
+        // the clarity of a ~1 s room at 2 m is a few dB either side of zero.
+        assert!(edt < 2.0 * t30 && edt > 0.5 * t30, "EDT {edt} vs T30 {t30}");
+        assert!((t30 - band("band_rt60", 3)).abs() < 0.5 * t30, "T30 {t30}");
+        assert!(c50 > -10.0 && c50 < 15.0, "C50 {c50} dB");
+    }
+
+    #[test]
+    fn rir_has_no_dc_ramp_or_cut_off_at_the_end_of_the_modal_recording() {
+        let (_, h) = app_default(0.35);
+        let peak = h.iter().fold(0.0_f32, |a, &v| a.max(v.abs())) as f64;
+        let mean = h.iter().map(|&v| v as f64).sum::<f64>() / h.len() as f64;
+        assert!(mean.abs() < 1e-3 * peak, "DC offset {mean} (peak {peak})");
+        // Energy decays monotonically across the modal window: each 50 ms
+        // block after the first 100 ms is quieter than the one before.
+        let blocks: Vec<f64> = (2..9).map(|k| window_db(&h, k as f64 * 0.05, (k + 1) as f64 * 0.05)).collect();
+        for w in blocks.windows(2) {
+            assert!(w[1] < w[0] + 1.0, "energy rises: {blocks:?}");
+        }
+    }
+
+    #[test]
+    fn low_band_keeps_ringing_after_the_modal_recording_ends() {
+        let (_, h) = app_default(0.35);
+        let mut low: Vec<f64> = h.iter().map(|&v| v as f64).collect();
+        crate::filters::lr4_lowpass_apply(&mut low, 200.0, 48_000.0);
+        let e = |t0: f64, t1: f64| -> f64 {
+            low[(t0 * 48_000.0) as usize..(t1 * 48_000.0) as usize].iter().map(|v| v * v).sum::<f64>().max(1e-30)
+        };
+        // ~1 s low-frequency RT: 60 dB / s, so 0.2 s later is ~12 dB down, not silent.
+        let drop = 10.0 * (e(0.25, 0.3) / e(0.45, 0.5)).log10();
+        assert!(drop > 3.0 && drop < 30.0, "low band drops {drop} dB from 0.25 s to 0.45 s");
+    }
+
+    #[test]
+    fn modal_duration_does_not_change_the_level_of_the_response() {
+        let (a, _) = app_default(0.2);
+        let (b, _) = app_default(0.5);
+        let (ca, cb) = (a["c50"].as_f64().unwrap(), b["c50"].as_f64().unwrap());
+        assert!((ca - cb).abs() < 3.0, "C50 {ca} vs {cb}");
+    }
+}

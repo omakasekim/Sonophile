@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
     <title>Sonophile — Spatial Audio &amp; Room Acoustics Studio</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%226%22 fill=%22%2338bdf8%22/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body>
@@ -98,6 +99,7 @@
             <h2>Room</h2>
             <label>Width (m) <input id="room-w" type="range" min="3" max="12" step="0.1" value="5" /></label>
             <label>Depth (m) <input id="room-d" type="range" min="3" max="10" step="0.1" value="4" /></label>
+            <p id="room-size" class="readout" aria-live="polite"></p>
             <label>Height (m) <input id="room-h" type="range" min="2.2" max="6" step="0.1" value="2.7" /></label>
             <label>Wall material <select id="mat-wall"></select></label>
             <label>Floor material <select id="mat-floor"></select></label>

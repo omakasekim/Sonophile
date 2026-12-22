@@ -66,6 +66,29 @@ export function defaultState(): ProjectState {
 
 type Listener = (s: ProjectState) => void;
 
+export interface CommitOptions {
+  /**
+   * Gesture key: consecutive commits with the same key (one slider drag, one
+   * canvas drag) share a single undo step until `endGesture()` is called.
+   */
+  coalesce?: string;
+}
+
+/**
+ * Store listener that forwards the convolution params to the audio engine
+ * whenever they differ from what was last pushed. Subscribing it means undo,
+ * redo, snapshot loads and file opens all reach the engine, not just sliders.
+ */
+export function convSync(push: (c: ConvState) => void): Listener {
+  let last = '';
+  return (s) => {
+    const key = JSON.stringify(s.conv);
+    if (key === last) return;
+    last = key;
+    push(s.conv);
+  };
+}
+
 export class Store {
   state: ProjectState = defaultState();
   private undoStack: ProjectState[] = [];
@@ -73,6 +96,7 @@ export class Store {
   private snapshotA: ProjectState | null = null;
   private snapshotB: ProjectState | null = null;
   private listeners: Listener[] = [];
+  private gesture: string | null = null;
 
   subscribe(fn: Listener): void {
     this.listeners.push(fn);
@@ -84,15 +108,33 @@ export class Store {
     for (const fn of this.listeners) fn(s);
   }
 
-  commit(mutator: (s: ProjectState) => void): void {
-    this.undoStack.push(structuredClone(this.state));
-    if (this.undoStack.length > 100) this.undoStack.shift();
+  commit(mutator: (s: ProjectState) => void, opts: CommitOptions = {}): void {
+    const key = opts.coalesce ?? null;
+    if (key === null || key !== this.gesture) {
+      this.undoStack.push(structuredClone(this.state));
+      if (this.undoStack.length > 100) this.undoStack.shift();
+    }
+    this.gesture = key;
     this.redoStack = [];
     mutator(this.state);
     this.emit();
   }
 
+  /** Close the open gesture: the next commit starts a new undo step. */
+  endGesture(): void {
+    this.gesture = null;
+  }
+
+  canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
   setState(next: ProjectState): void {
+    this.gesture = null;
     this.state = next;
     this.emit();
   }
@@ -100,6 +142,7 @@ export class Store {
   undo(): void {
     const prev = this.undoStack.pop();
     if (!prev) return;
+    this.gesture = null;
     this.redoStack.push(structuredClone(this.state));
     this.state = prev;
     this.emit();
@@ -108,6 +151,7 @@ export class Store {
   redo(): void {
     const next = this.redoStack.pop();
     if (!next) return;
+    this.gesture = null;
     this.undoStack.push(structuredClone(this.state));
     this.state = next;
     this.emit();
@@ -136,6 +180,7 @@ export class Store {
 
   /** Replace the whole project as one undoable step. */
   private replace(next: ProjectState): void {
+    this.gesture = null;
     this.commit((s) => Object.assign(s, next));
   }
 
