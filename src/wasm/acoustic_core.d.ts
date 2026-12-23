@@ -3,7 +3,8 @@
 
 /**
  * Build the room and material library; returns a summary (surface count, area,
- * volume, Sabine RT60 per band).
+ * volume, Sabine RT60 per band with air absorption at 20 C and 50 % humidity
+ * unless the request has `temp_c` and `humidity`).
  */
 export function build_room(spec_json: string): string;
 
@@ -19,15 +20,17 @@ export function early_reflections(req_json: string): string;
 export function fdtd_excite(req_json: string): string;
 
 /**
- * Create the persistent FDTD grid (heatmap). Config JSON optional.
+ * Create the persistent FDTD grid (heatmap) over the room's bounding box. The
+ * walls absorb like the room's walls at 125/250 Hz unless the optional config
+ * has `admittance: [left, right, bottom, top]`.
  */
 export function fdtd_new(cfg_json: string): string;
 
 /**
- * Record the low-frequency modal response at the listener: creates a temporary
- * grid, injects an impulse at the source, and records the pressure at the
- * listener for `duration` seconds. Returns the recorded signal (Float32Array);
- * its sample rate is `1 / fdtd_dt()`.
+ * Record the low-frequency modal response at the listener for `duration`
+ * seconds after an impulse at the source, on a temporary rigid grid. The
+ * first value returned is the sample interval in seconds, the rest is the
+ * recording. Empty without a room.
  */
 export function fdtd_record(req_json: string): Float32Array;
 
@@ -73,7 +76,9 @@ export function room_modes_json(req_json: string): string;
 export function synthesize(req_json: string): string;
 
 /**
- * Run the stochastic ray tracer. Returns `{ histogram, bin_duration, ray_count, ray_paths }`.
+ * Run the stochastic ray tracer. Returns `{ histogram, bin_duration, n_bins,
+ * ray_count, ray_paths }`; `histogram` is the energy left in the room
+ * (`n_bins x 7`) and stops early when `max_bounces` runs out.
  */
 export function trace_rays(req_json: string): string;
 

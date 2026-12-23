@@ -26,6 +26,16 @@
           <button id="btn-loop" title="Loop stem continuously">Loop</button>
           <button id="btn-stop" title="Stop audio playback">Stop</button>
           <button id="btn-mic" title="Toggle live microphone">Mic</button>
+          <select id="export-channels" title="Channels of the exported WAV">
+            <option value="stereo" selected>Stereo</option>
+            <option value="binaural">Binaural</option>
+            <option value="mono">Mono</option>
+          </select>
+          <select id="export-format" title="Sample format of the exported WAV">
+            <option value="float32" selected>32-bit float</option>
+            <option value="pcm24">24-bit PCM</option>
+            <option value="pcm16">16-bit PCM</option>
+          </select>
           <button id="btn-export" title="Export RIR as WAV">Export WAV</button>
           <button id="btn-save" title="Download the project as JSON">Save</button>
           <button id="btn-open" title="Open a saved project JSON">Open</button>

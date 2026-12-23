@@ -80,17 +80,10 @@ function buildRequest(): SimulationRequest {
     humidity: 50,
     seed: 0x5eed5eed,
     sample_rate: 48000,
-    decay_length: 2.0,
     crossover_freq: 300,
     modal_duration: 0.35,
-    source_azimuth_deg: azimuthDeg(),
     directivity: s.directivity,
   };
-}
-
-function azimuthDeg(): number {
-  const s = store.state;
-  return (Math.atan2(s.listener.y - s.source.y, s.listener.x - s.source.x) * 180) / Math.PI;
 }
 
 function selectedStem(): StemKind {
@@ -129,6 +122,7 @@ async function loadOverlays(): Promise<void> {
     if (overlay === 'rays' || overlay === 'decay') {
       const res = await physics.traceRays({
         source: store.state.source,
+        directivity: store.state.directivity,
         ray_count: 300,
         max_bounces: 16,
         max_time: 0.6,
@@ -142,6 +136,7 @@ async function loadOverlays(): Promise<void> {
         source: store.state.source,
         listener: store.state.listener,
         max_order: 2,
+        directivity: store.state.directivity,
       });
       earlyCache = JSON.parse(er).reflections as EarlyReflection[];
     }
@@ -211,7 +206,7 @@ function startRenderLoop(): void {
 }
 
 function renderMetrics(m: MetricsReport): void {
-  const fmt = (v: number, unit = '') => (isFinite(v) ? `${v.toFixed(2)}${unit}` : '∞');
+  const fmt = (v: number | null, unit = '') => (v === null ? 'not measurable' : `${v.toFixed(2)}${unit}`);
   $('metrics').innerHTML = `
     <table>
       <tr><td>RT60 (T30)</td><td>${fmt(m.rt60_t30, ' s')}</td></tr>
@@ -219,7 +214,7 @@ function renderMetrics(m: MetricsReport): void {
       <tr><td>EDT</td><td>${fmt(m.edt, ' s')}</td></tr>
       <tr><td>C50</td><td>${fmt(m.c50, ' dB')}</td></tr>
       <tr><td>C80</td><td>${fmt(m.c80, ' dB')}</td></tr>
-      <tr><td>ITDG</td><td>${fmt(m.itdg * 1000, ' ms')}</td></tr>
+      <tr><td>ITDG</td><td>${fmt(m.itdg === null ? null : m.itdg * 1000, ' ms')}</td></tr>
       <tr><td>Early reflections</td><td>${m.early_reflection_count}</td></tr>
       <tr><td>Rays traced</td><td>${m.ray_count}</td></tr>
     </table>`;
@@ -253,6 +248,9 @@ function renderFrequencyPlot(m: MetricsReport): void {
 
 function renderAdvisor(m: MetricsReport): void {
   const hints: { text: string; ok: boolean }[] = [];
+  if (!m.direct_sound_visible) {
+    hints.push({ text: 'The direct sound is blocked: there is no clear line from source to listener.', ok: false });
+  }
   if (m.comb_filter_warning) {
     hints.push({ text: 'Flutter echo detected — add angled or diffusive surfaces.', ok: false });
   }
@@ -264,10 +262,10 @@ function renderAdvisor(m: MetricsReport): void {
   if (axial.length >= 2) {
     hints.push({ text: `Low-frequency modes at ${axial.map((mo) => mo.freq.toFixed(0)).join(', ')} Hz — add bass traps.`, ok: false });
   }
-  if (isFinite(m.rt60_t30) && m.rt60_t30 > 1.5) {
+  if (m.rt60_t30 !== null && m.rt60_t30 > 1.5) {
     hints.push({ text: `RT60 ${m.rt60_t30.toFixed(2)} s is long — add broadband absorption.`, ok: false });
   }
-  if (isFinite(m.rt60_t30) && m.rt60_t30 > 0.3 && m.rt60_t30 < 1.2) {
+  if (m.rt60_t30 !== null && m.rt60_t30 > 0.3 && m.rt60_t30 < 1.2) {
     hints.push({ text: 'Reverberation time is balanced for a control/mixing room.', ok: true });
   }
   $('advisor').innerHTML = hints
@@ -460,12 +458,19 @@ function bindUI(): void {
     $('btn-mic').classList.toggle('active', on);
   });
   $('btn-export').addEventListener('click', async () => {
-    const bytes = await physics.exportWav('float32', 'stereo');
-    const blob = new Blob([bytes as unknown as ArrayBuffer], { type: 'audio/wav' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'sonophile-rir.wav';
-    a.click();
+    const format = $<HTMLSelectElement>('export-format').value;
+    const channels = $<HTMLSelectElement>('export-channels').value;
+    try {
+      const bytes = await physics.exportWav(format, channels);
+      const blob = new Blob([bytes as unknown as ArrayBuffer], { type: 'audio/wav' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `sonophile-rir-${channels}-${format}.wav`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 0);
+    } catch (err) {
+      projectStatus(`Could not export: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
   });
 
   // Project files and share links.

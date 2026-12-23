@@ -1,5 +1,72 @@
 # Changelog
 
+## Unreleased
+
+Fixed
+
+- **Live convolution produced no usable sound.** The worklet read one sample
+  past its output buffer before the first block was ready. The resulting NaN
+  stayed in its damping filter, so every later sample, dry signal included, was
+  NaN. It also ran the new response twice per block instead of fading from the
+  old one.
+- The response had noise before the direct sound, and its late level was a fixed
+  2:1 ratio to the early sound with a made-up 0.8 s decay when none was
+  measured. C50, C80 and the reverb level hardly depended on the room. The tail
+  now follows the energy left in the ray-traced room and starts after the
+  image-source reflections.
+- Reflections were filtered by a low-pass that raised their bass by up to 15 dB.
+  Each octave band now has its own amplitude.
+- About a third of the third-order reflections could be missing, because a blocked
+  path also stopped all longer ones (50 instead of 62 in a shoebox), and
+  reflections could appear from behind a box. Openings reflected like walls.
+- The direct sound ignored the source directivity and anything in its way. The
+  ray tracer used the directivity gain as energy instead of its square, and the
+  supercardioid had no rear lobe.
+- Left and right were swapped, and a source behind the listener came out with
+  opposite polarity in the two stereo channels.
+- RT60 of live rooms was far too short, because the end of the simulated window
+  was taken for the end of the decay. Values that cannot be measured are now
+  shown as such; before, they made the metrics panel fail.
+- Two of the four FDTD walls added energy instead of absorbing it. The grid also
+  covered only part of rooms more than twice as deep as wide, was half a cell
+  off, and became unstable for `cfl` above 1. The sweep went far beyond what the
+  grid can carry.
+- The frequency response was taken through a Hann window, which removed the
+  direct sound, and then showed every 128th bin. It is now unwindowed, averaged
+  over 1/12 octave, on a logarithmic axis, with 0 dB = the source at 1 m.
+- Clockwise footprints lost all rays. Room modes stopped at the 40th order.
+- Sabine RT60 left out air absorption (8 kHz: about twice too long in the test
+  room) and openings.
+- WAV: 24-bit mono files with an odd length lacked the pad byte, float files
+  lacked the `fact` chunk, incomplete frames were written past the declared
+  size, and NaN reached the file.
+- A failed simulation showed the previous result as if it were new. Invalid
+  materials were silently replaced by drywall. Exporting before a simulation
+  saved an empty file.
+- The response is converted when the audio device does not run at 48 kHz.
+  Before, it played at the wrong speed.
+- The ray and reflection overlays ignored the source directivity.
+- README: removed the claims of threaded WASM and head orientation.
+
+Added
+
+- Export as mono, stereo or binaural WAV, in 32-bit float, 24-bit or 16-bit PCM.
+- The response length follows the room's decay (0.5 to 5 s, was always 2 s).
+- A hint when the direct sound is blocked. Reflections and the direct sound
+  include air absorption.
+- The wave field's walls absorb like the room's walls.
+- The worklet allocates nothing while it runs, loads a new response in small
+  steps, and smooths parameter changes.
+- 20 reference tests for the core and 11 Node tests for the worklet, the
+  resampler and the WASM file.
+
+Changed
+
+- `fdtd_record` returns the sample interval as its first value. The
+  `late_energy_ratio` option is gone, and `source_azimuth_deg` is clockwise from
+  the front and worked out from the positions when left out.
+- `acoustic-core` is formatted with rustfmt.
+
 ## 0.3.0 - 2026-12-22
 
 Fixed

@@ -25,13 +25,19 @@ import init, {
 
 const ready = init();
 
+/** The core reports failures as `{"error": ...}`; never pass one on as a result. */
+function checked(json: string): string {
+  if (json.startsWith('{"error"')) throw new Error(String(JSON.parse(json).error));
+  return json;
+}
+
 self.onmessage = async (event: MessageEvent) => {
   const msg = event.data as { id: number; type: string; [k: string]: unknown };
   try {
     await ready;
     switch (msg.type) {
       case 'synthesize': {
-        const summary = synthesize(JSON.stringify(msg.req));
+        const summary = checked(synthesize(JSON.stringify(msg.req)));
         const rir = {
           mono: rir_mono(),
           stereoL: rir_stereo_l(),
@@ -54,22 +60,22 @@ self.onmessage = async (event: MessageEvent) => {
         break;
       }
       case 'build_room': {
-        const summary = build_room(JSON.stringify(msg.spec));
+        const summary = checked(build_room(JSON.stringify(msg.spec)));
         (self as unknown as Worker).postMessage({ id: msg.id, summary });
         break;
       }
       case 'trace_rays': {
-        const result = trace_rays(JSON.stringify(msg.req));
+        const result = checked(trace_rays(JSON.stringify(msg.req)));
         (self as unknown as Worker).postMessage({ id: msg.id, result });
         break;
       }
       case 'early_reflections': {
-        const result = early_reflections(JSON.stringify(msg.req));
+        const result = checked(early_reflections(JSON.stringify(msg.req)));
         (self as unknown as Worker).postMessage({ id: msg.id, result });
         break;
       }
       case 'fdtd_new': {
-        const summary = fdtd_new(JSON.stringify(msg.cfg ?? {}));
+        const summary = checked(fdtd_new(JSON.stringify(msg.cfg ?? {})));
         (self as unknown as Worker).postMessage({ id: msg.id, summary });
         break;
       }
@@ -95,6 +101,7 @@ self.onmessage = async (event: MessageEvent) => {
       }
       case 'export_wav': {
         const bytes = rir_wav(msg.format as string, msg.channels as string);
+        if (bytes.length === 0) throw new Error('there is no impulse response to export yet');
         (self as unknown as Worker).postMessage({ id: msg.id, bytes }, [bytes.buffer]);
         break;
       }
