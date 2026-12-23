@@ -50,17 +50,20 @@ export interface SimulationRequest {
   source_azimuth_deg?: number;
   directivity?: string;
 }
+/** `null` marks a value that cannot be measured from this response. */
 export interface MetricsReport {
   sample_rate: number;
   length: number;
-  rt60_t30: number;
-  rt60_t20: number;
-  edt: number;
-  c50: number;
-  c80: number;
-  itdg: number;
-  band_rt60: number[];
-  sabine_rt60: number[];
+  rt60_t30: number | null;
+  rt60_t20: number | null;
+  edt: number | null;
+  c50: number | null;
+  c80: number | null;
+  itdg: number | null;
+  direct_sound_visible: boolean;
+  normalization_gain_db: number;
+  band_rt60: (number | null)[];
+  sabine_rt60: (number | null)[];
   band_centers: number[];
   freq_hz: number[];
   mag_db: number[];
@@ -71,6 +74,7 @@ export interface MetricsReport {
   ray_count: number;
 }
 export interface RirBuffers {
+  sampleRate: number;
   mono: Float32Array;
   stereoL: Float32Array;
   stereoR: Float32Array;
@@ -124,11 +128,11 @@ class PhysicsClient {
   }
 
   synthesize(req: SimulationRequest): Promise<{ summary: string; metrics: MetricsReport; rir: RirBuffers }> {
-    return this.call('synthesize', { req }).then((r) => ({
-      summary: String(r.summary),
-      metrics: JSON.parse(String(r.metrics)),
-      rir: r.rir as unknown as RirBuffers,
-    }));
+    return this.call('synthesize', { req }).then((r) => {
+      const metrics = JSON.parse(String(r.metrics)) as MetricsReport;
+      const rir = { ...(r.rir as Omit<RirBuffers, 'sampleRate'>), sampleRate: metrics.sample_rate };
+      return { summary: String(r.summary), metrics, rir };
+    });
   }
 
   traceRays(req: Record<string, unknown>): Promise<string> {

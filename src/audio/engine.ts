@@ -3,6 +3,7 @@
 // live AnalyserNode for spectrum/oscilloscope visuals, mic input & stem playback.
 
 import type { RirBuffers } from '../physics/client';
+import { resampleResponse } from './resample';
 import { generateStem, type StemKind } from './stems';
 
 const WORKLET_URL = new URL('./convolution-processor.js', import.meta.url);
@@ -181,9 +182,10 @@ export class AudioEngine {
   setRir(rir: RirBuffers): void {
     this.lastRir = rir;
     if (!this.conv) return;
-    // Clone buffers before transfer so `this.lastRir` is never neutered.
-    const lCopy = rir.stereoL.slice();
-    const rCopy = rir.stereoR.slice();
+    // The device may run at another rate than the simulation. This also makes
+    // copies, so the transfer never empties `this.lastRir`.
+    const lCopy = resampleResponse(rir.stereoL, rir.sampleRate, this.sampleRate);
+    const rCopy = resampleResponse(rir.stereoR, rir.sampleRate, this.sampleRate);
     this.conv.port.postMessage(
       { type: 'set-ir', left: lCopy, right: rCopy },
       [lCopy.buffer as ArrayBuffer, rCopy.buffer as ArrayBuffer]

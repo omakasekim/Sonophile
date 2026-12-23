@@ -1,17 +1,34 @@
 // Sonophile — uniform partitioned (FFT) stereo convolution AudioWorklet.
-// Dual-mono stereo: outL = inL ⊛ irL, outR = inR ⊛ irR, with overlap-add FDL,
-// click-free A/B snapshot crossfade, pre-delay, damping trim and stereo width.
+// Dual-mono stereo: outL = inL ⊛ irL, outR = inR ⊛ irR, by overlap-save with a
+// frequency-domain delay line, a crossfade between responses, pre-delay,
+// damping and stereo width. The wet signal is 511 samples late (one block).
+//
+// process() allocates nothing: every buffer is made in the constructor, or in
+// the message handler when a response is longer than MAX_IR_SECONDS. A new
+// response is transformed a few partitions per block so that a long one does
+// not hold up the audio thread.
 //
 // Plain JS (no imports) so it can be loaded directly by `addModule(new URL(...))`.
 
 'use strict';
 
-// ---------------- FFT (radix-2, iterative, in-place on real/imag arrays) ------
+const BLOCK = 512;
+const N = BLOCK * 2;
+const MAX_IR_SECONDS = 5;
+const MAX_PREDELAY_SECONDS = 0.2;
+const PARTITIONS_PER_BLOCK = 8;
+
+// ---------------- FFT (radix-2, in place, precomputed twiddles) ---------------
+const COS = new Float64Array(N / 2);
+const SIN = new Float64Array(N / 2);
+for (let i = 0; i < N / 2; i++) {
+  COS[i] = Math.cos((-2 * Math.PI * i) / N);
+  SIN[i] = Math.sin((-2 * Math.PI * i) / N);
+}
+
 function fft(re, im) {
-  const n = re.length;
-  if (n <= 1 || (n & (n - 1)) !== 0) return;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
+  for (let i = 1, j = 0; i < N; i++) {
+    let bit = N >> 1;
     for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
     if (i < j) {
@@ -19,118 +36,30 @@ function fft(re, im) {
       t = im[i]; im[i] = im[j]; im[j] = t;
     }
   }
-  for (let len = 2; len <= n; len <<= 1) {
-    const ang = (-2 * Math.PI) / len;
-    const wRe = Math.cos(ang), wIm = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let curRe = 1, curIm = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const a = i + k, b = i + k + len / 2;
-        const vr = re[b] * curRe - im[b] * curIm;
-        const vi = re[b] * curIm + im[b] * curRe;
+  for (let len = 2; len <= N; len <<= 1) {
+    const half = len >> 1, step = N / len;
+    for (let i = 0; i < N; i += len) {
+      for (let k = 0; k < half; k++) {
+        const c = COS[k * step], s = SIN[k * step];
+        const a = i + k, b = a + half;
+        const vr = re[b] * c - im[b] * s;
+        const vi = re[b] * s + im[b] * c;
         re[b] = re[a] - vr; im[b] = im[a] - vi;
         re[a] += vr; im[a] += vi;
-        const nRe = curRe * wRe - curIm * wIm;
-        curIm = curRe * wIm + curIm * wRe;
-        curRe = nRe;
       }
     }
   }
 }
 
-function ifft(re, im) {
-  for (let i = 0; i < im.length; i++) im[i] = -im[i];
-  fft(re, im);
-  const n = re.length;
-  for (let i = 0; i < n; i++) { re[i] /= n; im[i] = -im[i] / n; }
-}
-
-// ---------------- one convolution engine (one stereo IR) ----------------------
-class ConvEngine {
-  constructor(blockSize) {
-    this.blockSize = blockSize;
-    this.fftSize = blockSize * 2;
+/** Spectra of one stereo response, one N-point transform per partition. */
+class Response {
+  constructor(partitions) {
     this.partitions = 0;
-    this.irSpecL = []; // arrays of {re, im} per partition
-    this.irSpecR = [];
-    this.fdlL = null;  // flat ring of re/im spectra
-    this.fdlR = null;
-    this.fdlPos = 0;
-  }
-
-  setIR(irL, irR) {
-    const B = this.blockSize, N = this.fftSize;
-    const P = Math.max(1, Math.ceil(irL.length / B));
-    this.partitions = P;
-    this.irSpecL = new Array(P);
-    this.irSpecR = new Array(P);
-    for (let p = 0; p < P; p++) {
-      this.irSpecL[p] = this.partitionSpectrum(irL, p);
-      this.irSpecR[p] = this.partitionSpectrum(irR, p);
-    }
-    // FDL ring: P spectra × N complex (flat, interleaved re/im).
-    this.fdlL = new Float32Array(P * N * 2);
-    this.fdlR = new Float32Array(P * N * 2);
-    this.fdlPos = 0;
-  }
-
-  partitionSpectrum(ir, p) {
-    const B = this.blockSize, N = this.fftSize;
-    const re = new Float32Array(N), im = new Float32Array(N);
-    const start = p * B;
-    for (let i = 0; i < B; i++) {
-      const s = start + i;
-      re[i] = s < ir.length ? ir[s] : 0;
-    }
-    fft(re, im);
-    return { re, im };
-  }
-
-  // Convolve one block of B samples. Returns {l, r} Float32Array of B samples.
-  process(inputL, inputR) {
-    const B = this.blockSize, N = this.fftSize, P = this.partitions;
-    // FFT the input block (zero-padded).
-    const xL = new Float32Array(N), xIL = new Float32Array(N);
-    const xR = new Float32Array(N), xIR = new Float32Array(N);
-    for (let i = 0; i < B; i++) { xL[i] = inputL[i]; xR[i] = inputR[i]; }
-    fft(xL, xIL);
-    fft(xR, xIR);
-
-    // Store into FDL ring.
-    const base = this.fdlPos * N * 2;
-    for (let i = 0; i < N; i++) {
-      this.fdlL[base + 2 * i] = xL[i];
-      this.fdlL[base + 2 * i + 1] = xIL[i];
-      this.fdlR[base + 2 * i] = xR[i];
-      this.fdlR[base + 2 * i + 1] = xIR[i];
-    }
-
-    // Accumulate Y = Σ FDL[pos-k] ⊙ spec[k].
-    const accL = new Float32Array(N), accIL = new Float32Array(N);
-    const accR = new Float32Array(N), accIR = new Float32Array(N);
-    for (let k = 0; k < P; k++) {
-      const idx = (this.fdlPos - k + P) % P;
-      const fbase = idx * N * 2;
-      const sL = this.irSpecL[k], sR = this.irSpecR[k];
-      for (let i = 0; i < N; i++) {
-        const a = this.fdlL[fbase + 2 * i], b = this.fdlL[fbase + 2 * i + 1];
-        const c = sL.re[i], d = sL.im[i];
-        accL[i] += a * c - b * d;
-        accIL[i] += a * d + b * c;
-        const e = this.fdlR[fbase + 2 * i], f = this.fdlR[fbase + 2 * i + 1];
-        const g = sR.re[i], h = sR.im[i];
-        accR[i] += e * g - f * h;
-        accIR[i] += e * h + f * g;
-      }
-    }
-    this.fdlPos = (this.fdlPos + 1) % P;
-
-    ifft(accL, accIL);
-    ifft(accR, accIR);
-    // Overlap-add: keep all N samples but the tail overlaps the next block; the
-    // caller applies overlap-add buffering.
-    const outL = accL, outR = accR;
-    return { l: outL, r: outR };
+    this.capacity = partitions;
+    // Left in the real part, right in the imaginary part: one complex
+    // transform holds both channels (they are separated in `convolve`).
+    this.re = new Float32Array(partitions * N);
+    this.im = new Float32Array(partitions * N);
   }
 }
 
@@ -138,32 +67,37 @@ class ConvEngine {
 class ConvolutionProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.blockSize = 512;
-    this.fftSize = 1024;
-    this.engA = new ConvEngine(this.blockSize);
-    this.engB = new ConvEngine(this.blockSize);
-    this.active = this.engA;
-    this.inactive = this.engB;
-    this.hasIR = false;
-    this.fade = null; // { from, to, remaining }
-    this.fadeSamples = Math.round(sampleRate * 0.05); // 50 ms
+    const parts = Math.ceil((sampleRate * MAX_IR_SECONDS) / BLOCK) + 1;
+    this.capacity = parts;
+    this.active = new Response(parts);
+    this.next = new Response(parts);
+    this.loading = null; // { left, right, done } while `next` is transformed
+    this.queued = null;  // newest response that arrived while busy
+    this.fadeLength = Math.round(sampleRate * 0.05); // 50 ms
+    this.fadePos = -1;   // samples into the crossfade active → next; −1 = none
 
-    // Block buffering (128-sample render quantum → 512-sample blocks).
-    this.inBufL = new Float32Array(this.blockSize);
-    this.inBufR = new Float32Array(this.blockSize);
+    // Spectra of the last `capacity` input blocks, shared by both responses:
+    // a new response is applied to sound that is already in the room.
+    this.histRe = new Float32Array(parts * N);
+    this.histIm = new Float32Array(parts * N);
+    this.histPos = 0;
+
+    this.input = [new Float32Array(N), new Float32Array(N)]; // last two blocks
     this.inPos = 0;
-    this.outL = new Float32Array(this.blockSize);
-    this.outR = new Float32Array(this.blockSize);
-    this.outPos = this.blockSize; // force compute on first block
-    this.overlapL = new Float32Array(this.blockSize);
-    this.overlapR = new Float32Array(this.blockSize);
+    this.re = new Float64Array(N);
+    this.im = new Float64Array(N);
+    this.out = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+    this.fadeOut = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
 
+    // Targets, and the smoothed values used per sample (10 ms).
+    this.target = { dry: 0.5, wet: 0.5, width: 1, damping: 0.5 };
     this.dry = 0.5;
     this.wet = 0.5;
-    this.predelay = 0;
+    this.width = 1;
     this.damping = 0.5;
-    this.width = 1.0;
-    this.delayL = new Float32Array(Math.round(sampleRate * 0.2) + this.blockSize);
+    this.smooth = 1 - Math.exp(-1 / (0.01 * sampleRate));
+    this.predelay = 0;
+    this.delayL = new Float32Array(Math.ceil(sampleRate * MAX_PREDELAY_SECONDS) + 1);
     this.delayR = new Float32Array(this.delayL.length);
     this.delayPos = 0;
     this.lpL = 0; this.lpR = 0; // one-pole damping state
@@ -173,109 +107,172 @@ class ConvolutionProcessor extends AudioWorkletProcessor {
 
   onMessage(msg) {
     if (msg.type === 'set-ir') {
-      this.swapIR(msg.left, msg.right);
+      this.queued = { left: msg.left, right: msg.right, done: 0 };
+      this.reserve(Math.ceil(Math.max(msg.left.length, msg.right.length) / BLOCK));
     } else if (msg.type === 'param') {
-      if (msg.dry !== undefined) this.dry = msg.dry;
-      if (msg.wet !== undefined) this.wet = msg.wet;
-      if (msg.predelay !== undefined) this.predelay = Math.round(msg.predelay * sampleRate / 1000);
-      if (msg.damping !== undefined) this.damping = msg.damping;
-      if (msg.width !== undefined) this.width = msg.width;
+      for (const key of ['dry', 'wet', 'width', 'damping']) {
+        if (Number.isFinite(msg[key])) this.target[key] = msg[key];
+      }
+      if (Number.isFinite(msg.predelay)) {
+        const d = Math.round((msg.predelay * sampleRate) / 1000);
+        this.predelay = Math.max(0, Math.min(this.delayL.length - 1, d));
+      }
     }
   }
 
-  swapIR(left, right) {
-    if (!this.hasIR) {
-      this.active.setIR(left, right);
-      this.hasIR = true;
-    } else {
-      this.inactive.setIR(left, right);
-      this.fade = { from: this.active, to: this.inactive, remaining: this.fadeSamples };
-      // swap roles
-      const t = this.active; this.active = this.inactive; this.inactive = t;
+  /** Make room for responses longer than MAX_IR_SECONDS (none from the core). */
+  reserve(parts) {
+    if (parts <= this.capacity) return;
+    for (const r of [this.active, this.next]) {
+      const re = new Float32Array(parts * N), im = new Float32Array(parts * N);
+      re.set(r.re); im.set(r.im);
+      r.re = re; r.im = im; r.capacity = parts;
     }
+    this.histRe = new Float32Array(parts * N);
+    this.histIm = new Float32Array(parts * N);
+    this.histPos = 0;
+    this.capacity = parts;
   }
 
   process(inputs, outputs) {
     const input = inputs[0];
     const output = outputs[0];
-    const ch = Math.min(input.length, output.length);
-    const inL = input[0] || new Float32Array(128);
-    const inR = input[1] || inL;
-    const outLch = output[0];
-    const outRch = output[1] || outLch;
-    const n = output[0].length; // 128
+    if (!output || output.length === 0) return true;
+    const inL = input && input.length > 0 ? input[0] : null;
+    const inR = input && input.length > 1 ? input[1] : inL;
+    const outL = output[0];
+    const outR = output.length > 1 ? output[1] : null;
+    const len = this.delayL.length;
 
-    for (let i = 0; i < n; i++) {
-      this.inBufL[this.inPos] = inL[i];
-      this.inBufR[this.inPos] = inR[i];
-      this.inPos++;
-      if (this.inPos === this.blockSize) {
+    for (let i = 0; i < outL.length; i++) {
+      const xl = inL ? inL[i] : 0, xr = inR ? inR[i] : 0;
+      // A single NaN would stay in the filters for ever.
+      const dryL = Number.isFinite(xl) ? xl : 0, dryR = Number.isFinite(xr) ? xr : 0;
+      this.input[0][BLOCK + this.inPos] = dryL;
+      this.input[1][BLOCK + this.inPos] = dryR;
+      if (++this.inPos === BLOCK) {
         this.computeBlock();
         this.inPos = 0;
       }
-      const idx = this.outPos;
-      let wl = this.outL[idx];
-      let wr = this.outR[idx];
 
-      // Damping (one-pole low-pass on wet).
-      const lp = 1 - this.damping * 0.5; // damping → more low-pass
-      this.lpL += lp * (wl - this.lpL);
-      this.lpR += lp * (wr - this.lpR);
-      wl = this.lpL; wr = this.lpR;
+      const s = this.smooth, t = this.target;
+      this.dry += s * (t.dry - this.dry);
+      this.wet += s * (t.wet - this.wet);
+      this.width += s * (t.width - this.width);
+      this.damping += s * (t.damping - this.damping);
+
+      // Damping: one-pole low-pass on the wet signal.
+      const lp = 1 - this.damping * 0.5;
+      this.lpL += lp * (this.out[0][this.inPos] - this.lpL);
+      this.lpR += lp * (this.out[1][this.inPos] - this.lpR);
 
       // Pre-delay (wet only).
-      const dpos = this.delayPos;
-      this.delayL[dpos] = wl; this.delayR[dpos] = wr;
-      const dIdx = (dpos - this.predelay + this.delayL.length) % this.delayL.length;
-      const dwl = this.delayL[dIdx], dwr = this.delayR[dIdx];
+      const pos = this.delayPos;
+      this.delayL[pos] = this.lpL;
+      this.delayR[pos] = this.lpR;
+      const from = pos >= this.predelay ? pos - this.predelay : pos - this.predelay + len;
+      const wl = this.delayL[from], wr = this.delayR[from];
+      this.delayPos = pos + 1 === len ? 0 : pos + 1;
 
       // Stereo width (mid/side).
-      const mid = (dwl + dwr) * 0.5, side = (dwl - dwr) * 0.5;
-      const wetL = mid + this.width * side;
-      const wetR = mid - this.width * side;
-
-      outLch[i] = this.dry * inL[i] + this.wet * wetL;
-      if (outRch !== outLch) outRch[i] = this.dry * inR[i] + this.wet * wetR;
-      else outLch[i] = 0.5 * (this.dry * inL[i] + this.wet * wetL) + 0.5 * (this.dry * inR[i] + this.wet * wetR);
-
-      this.delayPos = (this.delayPos + 1) % this.delayL.length;
-      this.outPos++;
+      const mid = (wl + wr) * 0.5, side = (wl - wr) * 0.5 * this.width;
+      const yl = this.dry * dryL + this.wet * (mid + side);
+      const yr = this.dry * dryR + this.wet * (mid - side);
+      if (outR) { outL[i] = yl; outR[i] = yr; } else outL[i] = 0.5 * (yl + yr);
     }
     return true;
   }
 
-  computeBlock() {
-    // Convolve the current block on both engines (if IR present).
-    let l = new Float32Array(this.blockSize);
-    let r = new Float32Array(this.blockSize);
-    if (!this.hasIR) { l.fill(0); r.fill(0); }
-    else {
-      const a = this.active.process(this.inBufL, this.inBufR);
-      l = a.l; r = a.r;
-      if (this.fade) {
-        const b = this.fade.to.process(this.inBufL, this.inBufR);
-        const steps = this.fade.remaining;
-        if (steps <= 0) { this.fade = null; }
-        else {
-          // Crossfade over the whole block.
-          for (let i = 0; i < this.blockSize; i++) {
-            const t = Math.min(1, i / steps);
-            l[i] = a.l[i] * (1 - t) + b.l[i] * t;
-            r[i] = a.r[i] * (1 - t) + b.r[i] * t;
-          }
-          this.fade.remaining = Math.max(0, steps - this.blockSize);
-          if (this.fade.remaining === 0) this.fade = null;
-        }
+  /** Transform a few more partitions of a waiting response. */
+  loadSome() {
+    if (!this.loading) {
+      if (!this.queued || this.fadePos >= 0) return;
+      this.loading = this.queued;
+      this.queued = null;
+      this.next.partitions = Math.max(
+        1, Math.ceil(Math.max(this.loading.left.length, this.loading.right.length) / BLOCK));
+    }
+    const { left, right } = this.loading;
+    const { re, im, next } = this;
+    for (let k = 0; k < PARTITIONS_PER_BLOCK && this.loading.done < next.partitions; k++) {
+      const p = this.loading.done++;
+      for (let i = 0; i < BLOCK; i++) {
+        const at = p * BLOCK + i;
+        re[i] = at < left.length ? left[at] : 0;
+        im[i] = at < right.length ? right[at] : 0;
+        re[BLOCK + i] = 0;
+        im[BLOCK + i] = 0;
+      }
+      fft(re, im);
+      next.re.set(re, p * N);
+      next.im.set(im, p * N);
+    }
+    if (this.loading.done === next.partitions) {
+      this.loading = null;
+      this.fadePos = 0;
+    }
+  }
+
+  /** Convolve the input history with `r`; the newest BLOCK samples go to `out`. */
+  convolve(r, out) {
+    const { re, im, histRe, histIm, capacity } = this;
+    re.fill(0);
+    im.fill(0);
+    for (let p = 0; p < r.partitions; p++) {
+      const h = ((this.histPos - p + capacity) % capacity) * N;
+      const q = p * N;
+      for (let i = 0; i < N; i++) {
+        const m = (N - i) & (N - 1);
+        // Split the packed spectra X = L + iR into L(i) and R(i) ...
+        const xa = histRe[h + i], xb = histIm[h + i], xc = histRe[h + m], xd = histIm[h + m];
+        const ha = r.re[q + i], hb = r.im[q + i], hc = r.re[q + m], hd = r.im[q + m];
+        const xlr = xa + xc, xli = xb - xd, xrr = xb + xd, xri = xc - xa;
+        const hlr = ha + hc, hli = hb - hd, hrr = hb + hd, hri = hc - ha;
+        const lr = xlr * hlr - xli * hli, li = xlr * hli + xli * hlr;
+        const rr = xrr * hrr - xri * hri, ri = xrr * hri + xri * hrr;
+        // ... multiply each by its response, and pack again: Y = YL + i YR.
+        re[i] += 0.25 * (lr - ri);
+        im[i] += 0.25 * (li + rr);
       }
     }
-    // Overlap-add the N-length convolution into B-length output.
-    for (let i = 0; i < this.blockSize; i++) {
-      this.outL[i] = l[i] + this.overlapL[i];
-      this.outR[i] = r[i] + this.overlapR[i];
-      this.overlapL[i] = l[i + this.blockSize];
-      this.overlapR[i] = r[i + this.blockSize];
+    // Inverse transform: conjugate, forward, conjugate, scale.
+    for (let i = 0; i < N; i++) im[i] = -im[i];
+    fft(re, im);
+    for (let i = 0; i < BLOCK; i++) {
+      out[0][i] = re[BLOCK + i] / N;
+      out[1][i] = -im[BLOCK + i] / N;
     }
-    this.outPos = 0;
+  }
+
+  computeBlock() {
+    this.loadSome();
+
+    const [xl, xr] = this.input;
+    this.re.set(xl);
+    this.im.set(xr);
+    fft(this.re, this.im);
+    this.histPos = this.histPos + 1 === this.capacity ? 0 : this.histPos + 1;
+    this.histRe.set(this.re, this.histPos * N);
+    this.histIm.set(this.im, this.histPos * N);
+    xl.copyWithin(0, BLOCK);
+    xr.copyWithin(0, BLOCK);
+
+    this.convolve(this.active, this.out);
+    if (this.fadePos >= 0) {
+      this.convolve(this.next, this.fadeOut);
+      for (let i = 0; i < BLOCK; i++) {
+        const t = Math.min(1, (this.fadePos + i) / this.fadeLength);
+        this.out[0][i] += t * (this.fadeOut[0][i] - this.out[0][i]);
+        this.out[1][i] += t * (this.fadeOut[1][i] - this.out[1][i]);
+      }
+      this.fadePos += BLOCK;
+      if (this.fadePos >= this.fadeLength) {
+        const old = this.active;
+        this.active = this.next;
+        this.next = old;
+        this.fadePos = -1;
+      }
+    }
   }
 }
 
