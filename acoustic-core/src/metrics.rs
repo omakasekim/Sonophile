@@ -31,7 +31,9 @@ pub fn schroeder_edc_db(h: &[f64]) -> Vec<f64> {
         edc[i] = acc;
     }
     let peak = edc.first().copied().unwrap_or(1.0).max(1e-20);
-    edc.iter().map(|&e| 10.0 * (e / peak).max(1e-12).log10()).collect()
+    edc.iter()
+        .map(|&e| 10.0 * (e / peak).max(1e-12).log10())
+        .collect()
 }
 
 /// RT60 from an energy decay curve using the `-5 … -35 dB` (T30) and
@@ -42,9 +44,7 @@ pub fn rt60_t20_t30_edt(edc_db: &[f64], sample_rate: f64) -> (f64, f64, f64) {
     let n = edc_db.len();
     let to_t = |idx: usize| idx as f64 / sample_rate;
 
-    let first_below = |db: f64| -> Option<usize> {
-        edc_db.iter().position(|&v| v <= db)
-    };
+    let first_below = |db: f64| -> Option<usize> { edc_db.iter().position(|&v| v <= db) };
 
     let fit_segment = |lo: f64, hi: f64| -> Option<f64> {
         let start = first_below(lo)?;
@@ -71,7 +71,11 @@ pub fn rt60_t20_t30_edt(edc_db: &[f64], sample_rate: f64) -> (f64, f64, f64) {
                 let xs: Vec<f64> = (start..=e).map(to_t).collect();
                 let ys: Vec<f64> = (start..=e).map(|i| edc_db[i]).collect();
                 let (slope, _) = linear_regression(&xs, &ys);
-                if slope < 0.0 { -60.0 / slope } else { f64::INFINITY }
+                if slope < 0.0 {
+                    -60.0 / slope
+                } else {
+                    f64::INFINITY
+                }
             }
             _ => f64::INFINITY,
         }
@@ -141,7 +145,10 @@ pub fn band_rt60_from_histogram(hist: &[[f64; 7]], bin_duration: f64) -> [f64; 7
             edc[i] = acc;
         }
         let peak = edc[0].max(1e-20);
-        let edc_db: Vec<f64> = edc.iter().map(|&e| 10.0 * (e / peak).max(1e-12).log10()).collect();
+        let edc_db: Vec<f64> = edc
+            .iter()
+            .map(|&e| 10.0 * (e / peak).max(1e-12).log10())
+            .collect();
         let first_below = |db: f64| edc_db.iter().position(|&v| v <= db);
         if let (Some(start), Some(end)) = (first_below(-5.0), first_below(-35.0)) {
             if end > start {
@@ -182,10 +189,12 @@ mod tests {
         let rt60 = 0.5;
         let decay = 6.9078 / rt60;
         let n = (sr * 1.0) as usize;
-        let h: Vec<f64> = (0..n).map(|i| {
-            let t = i as f64 / sr;
-            (-decay * t).exp() * ((i as f64 * 0.7).sin() * 0.5 + 0.5)
-        }).collect();
+        let h: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr;
+                (-decay * t).exp() * ((i as f64 * 0.7).sin() * 0.5 + 0.5)
+            })
+            .collect();
         let edc = schroeder_edc_db(&h);
         let (t30, _t20, _edt) = rt60_t20_t30_edt(&edc, sr);
         assert!(t30.is_finite());
@@ -210,7 +219,10 @@ mod tests {
         // used to panic with a slice index out of range.
         let h = vec![0.5_f64; 480];
         let (c50, c80) = clarity(&h, 48_000.0);
-        assert!(c50 > 100.0 && c80 > 100.0, "all energy is early: {c50}, {c80}");
+        assert!(
+            c50 > 100.0 && c80 > 100.0,
+            "all energy is early: {c50}, {c80}"
+        );
         // An empty response does not panic either (no energy at all: -inf dB).
         let (e50, e80) = clarity(&[], 48_000.0);
         assert!(!e50.is_nan() && !e80.is_nan());
@@ -225,14 +237,29 @@ mod tests {
         let far = decaying_ir(sr, 0.5, (0.029 * sr) as usize);
         let (c50_near, c80_near) = clarity(&near, sr);
         let (c50_far, c80_far) = clarity(&far, sr);
-        assert!((c50_near - c50_far).abs() < 0.05, "C50 {c50_near} vs {c50_far}");
-        assert!((c80_near - c80_far).abs() < 0.05, "C80 {c80_near} vs {c80_far}");
+        assert!(
+            (c50_near - c50_far).abs() < 0.05,
+            "C50 {c50_near} vs {c50_far}"
+        );
+        assert!(
+            (c80_near - c80_far).abs() < 0.05,
+            "C80 {c80_near} vs {c80_far}"
+        );
 
         let (t30_near, _, edt_near) = decay_times(&near, sr);
         let (t30_far, _, edt_far) = decay_times(&far, sr);
-        assert!((edt_near - edt_far).abs() < 0.01, "EDT {edt_near} vs {edt_far}");
-        assert!((t30_near - t30_far).abs() < 0.01, "T30 {t30_near} vs {t30_far}");
-        assert!((edt_near - 0.5).abs() < 0.08, "EDT {edt_near}, expected ~0.5");
+        assert!(
+            (edt_near - edt_far).abs() < 0.01,
+            "EDT {edt_near} vs {edt_far}"
+        );
+        assert!(
+            (t30_near - t30_far).abs() < 0.01,
+            "T30 {t30_near} vs {t30_far}"
+        );
+        assert!(
+            (edt_near - 0.5).abs() < 0.08,
+            "EDT {edt_near}, expected ~0.5"
+        );
     }
 
     #[test]

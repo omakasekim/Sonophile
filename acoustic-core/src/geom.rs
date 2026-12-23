@@ -112,9 +112,12 @@ impl Aabb {
         2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
     }
     pub fn contains(&self, p: Vec3) -> bool {
-        p.x >= self.min.x && p.x <= self.max.x
-            && p.y >= self.min.y && p.y <= self.max.y
-            && p.z >= self.min.z && p.z <= self.max.z
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
     }
 }
 
@@ -137,7 +140,11 @@ impl Surface {
     /// Centroid (area-weighted average of triangle centroids).
     pub fn centroid(&self) -> Vec3 {
         if self.vertices.len() < 3 {
-            return self.vertices.first().copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            return self
+                .vertices
+                .first()
+                .copied()
+                .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
         }
         let p0 = self.vertices[0];
         let mut area_sum = 0.0;
@@ -225,8 +232,8 @@ pub fn point_in_polygon(vertices: &[Vec3], normal: &Vec3, p: Vec3) -> bool {
         let (ui, vi_) = (u(vi), v(vi));
         let (uj, vj_) = (u(vj), v(vj));
         let (up, vp) = (u(p), v(p));
-        let intersects = ((vi_ > vp) != (vj_ > vp))
-            && (up < (uj - ui) * (vp - vi_) / (vj_ - vi_) + ui);
+        let intersects =
+            ((vi_ > vp) != (vj_ > vp)) && (up < (uj - ui) * (vp - vi_) / (vj_ - vi_) + ui);
         if intersects {
             inside = !inside;
         }
@@ -341,9 +348,15 @@ mod tests {
     #[test]
     fn ray_aabb_hit_and_miss() {
         let bb = Aabb::from_points(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)]);
-        let hit = Ray { origin: Vec3::new(0.5, 0.5, 3.0), dir: Vec3::new(0.0, 0.0, -1.0) };
+        let hit = Ray {
+            origin: Vec3::new(0.5, 0.5, 3.0),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+        };
         assert!(ray_aabb(&hit, &bb).is_some());
-        let miss = Ray { origin: Vec3::new(2.0, 0.5, 3.0), dir: Vec3::new(0.0, 0.0, -1.0) };
+        let miss = Ray {
+            origin: Vec3::new(2.0, 0.5, 3.0),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+        };
         assert!(ray_aabb(&miss, &bb).is_none());
     }
 

@@ -33,7 +33,10 @@ pub fn room_modes(dims: (f64, f64, f64), c: f64, max_freq: f64) -> Vec<RoomMode>
                     continue;
                 }
                 let f = c / 2.0
-                    * ((nx as f64 / lx).powi(2) + (ny as f64 / ly).powi(2) + (nz as f64 / lz).powi(2)).sqrt();
+                    * ((nx as f64 / lx).powi(2)
+                        + (ny as f64 / ly).powi(2)
+                        + (nz as f64 / lz).powi(2))
+                    .sqrt();
                 if f > max_freq {
                     continue;
                 }
@@ -43,11 +46,21 @@ pub fn room_modes(dims: (f64, f64, f64), c: f64, max_freq: f64) -> Vec<RoomMode>
                     2 => ModeKind::Tangential,
                     _ => ModeKind::Oblique,
                 };
-                out.push(RoomMode { freq: f, nx, ny, nz, kind });
+                out.push(RoomMode {
+                    freq: f,
+                    nx,
+                    ny,
+                    nz,
+                    kind,
+                });
             }
         }
     }
-    out.sort_by(|a, b| a.freq.partial_cmp(&b.freq).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        a.freq
+            .partial_cmp(&b.freq)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out
 }
 

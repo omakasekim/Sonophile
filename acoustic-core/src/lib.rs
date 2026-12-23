@@ -8,7 +8,11 @@
 // `Vec3::add`/`sub`/`neg`, `RoomSpec::default` and `WavFormat::from_str` are
 // the established inherent API, and the image-source builder takes its full
 // parameter set explicitly; renaming or bundling them would be API churn.
-#![allow(clippy::should_implement_trait, clippy::too_many_arguments, clippy::type_complexity)]
+#![allow(
+    clippy::should_implement_trait,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
 
 pub mod fdtd;
 pub mod fft;
@@ -25,7 +29,6 @@ pub mod room;
 pub mod wav;
 
 use std::cell::RefCell;
-
 
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
@@ -192,7 +195,15 @@ pub fn early_reflections(req_json: &str) -> String {
             return json!({ "error": "call build_room first" }).to_string();
         };
         let dv = js(&v, "directivity", "omnidirectional");
-        let refl = image_source::early_reflections(room, source, listener, &e.materials, max_order, SPEED_OF_SOUND, &dv);
+        let refl = image_source::early_reflections(
+            room,
+            source,
+            listener,
+            &e.materials,
+            max_order,
+            SPEED_OF_SOUND,
+            &dv,
+        );
         let list: Vec<Value> = refl
             .iter()
             .map(|r| {
@@ -402,7 +413,11 @@ pub fn fdtd_record(req_json: &str) -> Vec<f32> {
         let c = SPEED_OF_SOUND;
         let cfg = match &e.room {
             Some(geo) => fdtd_config_for_room(geo, c),
-            None => FdtdConfig { nx: 64, ny: 48, ..Default::default() },
+            None => FdtdConfig {
+                nx: 64,
+                ny: 48,
+                ..Default::default()
+            },
         };
         let mut grid = Fdtd2D::new(&cfg);
         let dt = grid.dt;
@@ -473,7 +488,15 @@ pub fn synthesize(req_json: &str) -> String {
         };
         let materials = e.materials.clone();
         let dv = js(&v, "directivity", "omnidirectional");
-        let refl = image_source::early_reflections(room, source, listener, &materials, image_order, SPEED_OF_SOUND, &dv);
+        let refl = image_source::early_reflections(
+            room,
+            source,
+            listener,
+            &materials,
+            image_order,
+            SPEED_OF_SOUND,
+            &dv,
+        );
         let ray = ray_tracer::trace_rays(room, source, &materials, &ray_opts);
 
         // FDTD modal recording.
@@ -488,9 +511,20 @@ pub fn synthesize(req_json: &str) -> String {
             grid.step();
         }
 
-        let rir = synthesize_rir(room, &materials, source, listener, &refl, &ray, &modal, fdtd_dt, &rir_opts);
+        let rir = synthesize_rir(
+            room, &materials, source, listener, &refl, &ray, &modal, fdtd_dt, &rir_opts,
+        );
 
-        let metrics = compute_metrics_json(&rir, &refl, &ray, room, &materials, source, listener, rir_opts.sample_rate);
+        let metrics = compute_metrics_json(
+            &rir,
+            &refl,
+            &ray,
+            room,
+            &materials,
+            source,
+            listener,
+            rir_opts.sample_rate,
+        );
         e.source = source;
         e.listener = listener;
         e.rir = Some(rir);
@@ -515,10 +549,15 @@ fn compute_metrics_json(
     let (rt60_t30, rt60_t20, edt) = decay_times(&mono, sample_rate);
     let (c50, c80) = clarity(&mono, sample_rate);
     let direct_t = source.sub(listener).len() / SPEED_OF_SOUND;
-    let itdg = refl.first().map(|r| (r.time - direct_t).max(0.0)).unwrap_or(0.0);
+    let itdg = refl
+        .first()
+        .map(|r| (r.time - direct_t).max(0.0))
+        .unwrap_or(0.0);
 
     let band_rt = band_rt60_from_histogram(&ray.histogram, ray.bin_duration);
-    let sabine: Vec<f64> = (0..N_BANDS).map(|b| sabine_rt60(room, materials, b)).collect();
+    let sabine: Vec<f64> = (0..N_BANDS)
+        .map(|b| sabine_rt60(room, materials, b))
+        .collect();
 
     // Magnitude frequency response (downsampled).
     let (freqs, mags) = fft::magnitude_spectrum_db(&mono, sample_rate);
@@ -530,7 +569,11 @@ fn compute_metrics_json(
     let lx = room.bounds.max.x - room.bounds.min.x;
     let ly = room.bounds.max.y - room.bounds.min.y;
     let lz = room.bounds.max.z - room.bounds.min.z;
-    let modes = room_modes((lx.max(0.1), ly.max(0.1), lz.max(0.1)), SPEED_OF_SOUND, 300.0);
+    let modes = room_modes(
+        (lx.max(0.1), ly.max(0.1), lz.max(0.1)),
+        SPEED_OF_SOUND,
+        300.0,
+    );
 
     // SBIR dips from first-order reflections.
     let direct_dist = source.sub(listener).len();
@@ -553,7 +596,9 @@ fn compute_metrics_json(
         intervals.push((w[1].time - w[0].time) * 1000.0);
     }
     let comb_warning = intervals.len() >= 3
-        && intervals.windows(3).any(|w| (w[0] - w[1]).abs() < w[0] * 0.08 && (w[1] - w[2]).abs() < w[1] * 0.08);
+        && intervals
+            .windows(3)
+            .any(|w| (w[0] - w[1]).abs() < w[0] * 0.08 && (w[1] - w[2]).abs() < w[1] * 0.08);
 
     json!({
         "sample_rate": sample_rate,
@@ -683,7 +728,10 @@ mod tests {
 
     #[test]
     fn build_room_rejects_degenerate() {
-        let spec = RoomSpec { floorplan: vec![], ..RoomSpec::default() };
+        let spec = RoomSpec {
+            floorplan: vec![],
+            ..RoomSpec::default()
+        };
         let req = json!({ "room": spec });
         let out = build_room(&req.to_string());
         assert!(out.contains("error"));
@@ -725,7 +773,9 @@ mod tests {
         let spec = RoomSpec::default();
         let req = json!({ "room": spec, "materials": default_materials() });
         build_room(&req.to_string());
-        let er = early_reflections(r#"{"source":{"x":0,"y":0,"z":1.2},"listener":{"x":2,"y":1,"z":1.2},"max_order":2}"#);
+        let er = early_reflections(
+            r#"{"source":{"x":0,"y":0,"z":1.2},"listener":{"x":2,"y":1,"z":1.2},"max_order":2}"#,
+        );
         let er_v: Value = serde_json::from_str(&er).unwrap();
         assert!(!er_v["reflections"].as_array().unwrap().is_empty());
         let tr = trace_rays(r#"{"ray_count":500,"max_bounces":5,"max_time":0.5,"n_bins":64}"#);
@@ -773,8 +823,16 @@ mod rir_balance_tests {
     }
 
     fn window_db(h: &[f32], t0: f64, t1: f64) -> f64 {
-        let (a, b) = ((t0 * 48_000.0) as usize, ((t1 * 48_000.0) as usize).min(h.len()));
-        10.0 * h[a..b].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().max(1e-30).log10()
+        let (a, b) = (
+            (t0 * 48_000.0) as usize,
+            ((t1 * 48_000.0) as usize).min(h.len()),
+        );
+        10.0 * h[a..b]
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .max(1e-30)
+            .log10()
     }
 
     #[test]
@@ -786,7 +844,10 @@ mod rir_balance_tests {
         // Ray-traced 500 Hz / 1 kHz decay vs Sabine (air absorption is small there).
         for i in [2, 3] {
             let (rt, sab) = (band("band_rt60", i), band("sabine_rt60", i));
-            assert!((rt - sab).abs() < 0.25 * sab, "band {i}: ray RT {rt} vs Sabine {sab}");
+            assert!(
+                (rt - sab).abs() < 0.25 * sab,
+                "band {i}: ray RT {rt} vs Sabine {sab}"
+            );
         }
         // The broadband RIR decays consistently: EDT and T30 within a factor of
         // two (it was EDT 3.38 s vs T30 0.19 s), T30 near the band values, and
@@ -804,7 +865,9 @@ mod rir_balance_tests {
         assert!(mean.abs() < 1e-3 * peak, "DC offset {mean} (peak {peak})");
         // Energy decays monotonically across the modal window: each 50 ms
         // block after the first 100 ms is quieter than the one before.
-        let blocks: Vec<f64> = (2..9).map(|k| window_db(&h, k as f64 * 0.05, (k + 1) as f64 * 0.05)).collect();
+        let blocks: Vec<f64> = (2..9)
+            .map(|k| window_db(&h, k as f64 * 0.05, (k + 1) as f64 * 0.05))
+            .collect();
         for w in blocks.windows(2) {
             assert!(w[1] < w[0] + 1.0, "energy rises: {blocks:?}");
         }
@@ -816,11 +879,18 @@ mod rir_balance_tests {
         let mut low: Vec<f64> = h.iter().map(|&v| v as f64).collect();
         crate::filters::lr4_lowpass_apply(&mut low, 200.0, 48_000.0);
         let e = |t0: f64, t1: f64| -> f64 {
-            low[(t0 * 48_000.0) as usize..(t1 * 48_000.0) as usize].iter().map(|v| v * v).sum::<f64>().max(1e-30)
+            low[(t0 * 48_000.0) as usize..(t1 * 48_000.0) as usize]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .max(1e-30)
         };
         // ~1 s low-frequency RT: 60 dB / s, so 0.2 s later is ~12 dB down, not silent.
         let drop = 10.0 * (e(0.25, 0.3) / e(0.45, 0.5)).log10();
-        assert!(drop > 3.0 && drop < 30.0, "low band drops {drop} dB from 0.25 s to 0.45 s");
+        assert!(
+            drop > 3.0 && drop < 30.0,
+            "low band drops {drop} dB from 0.25 s to 0.45 s"
+        );
     }
 
     #[test]

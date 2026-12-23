@@ -60,10 +60,22 @@ impl RoomSpec {
         let d = 4.0;
         RoomSpec {
             floorplan: vec![
-                Point2 { x: -w / 2.0, y: -d / 2.0 },
-                Point2 { x: w / 2.0, y: -d / 2.0 },
-                Point2 { x: w / 2.0, y: d / 2.0 },
-                Point2 { x: -w / 2.0, y: d / 2.0 },
+                Point2 {
+                    x: -w / 2.0,
+                    y: -d / 2.0,
+                },
+                Point2 {
+                    x: w / 2.0,
+                    y: -d / 2.0,
+                },
+                Point2 {
+                    x: w / 2.0,
+                    y: d / 2.0,
+                },
+                Point2 {
+                    x: -w / 2.0,
+                    y: d / 2.0,
+                },
             ],
             height: 2.7,
             wall_material: 0,
@@ -268,7 +280,11 @@ impl RoomGeometry {
                 }
             }
             surfaces.extend(build_wall_panels(
-                p0, p1, h, spec.wall_material, &wall_apertures,
+                p0,
+                p1,
+                h,
+                spec.wall_material,
+                &wall_apertures,
             ));
         }
 
@@ -317,7 +333,8 @@ pub fn air_absorption_db_per_m(temp_c: f64, humidity: f64, band: usize) -> f64 {
     let psat = 6.1121 * ((18.678 - temp_c / 234.5) * (temp_c / (257.14 + temp_c))).exp() * 100.0;
     let h = h_rel * psat / 101325.0; // molar fraction-ish
     let fr_o = 24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h);
-    let fr_n = (t_k / 293.15).powf(-0.5) * (9.0 + 280.0 * h * (-4.170 * ((t_k / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
+    let fr_n = (t_k / 293.15).powf(-0.5)
+        * (9.0 + 280.0 * h * (-4.170 * ((t_k / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
     let alpha = 8.686
         * f
         * f

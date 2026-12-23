@@ -119,7 +119,7 @@ pub fn early_reflections(
         }
         // Full path: source → r1 → r2 → … → rk → listener (r_k is first pushed).
         reflection_points.reverse(); // now r1, r2, ..., rk
-        // Occlusion: each leg must be unobstructed.
+                                     // Occlusion: each leg must be unobstructed.
         let mut total_distance = 0.0;
         let mut prev = source;
         let mut legs_ok = true;
@@ -146,13 +146,17 @@ pub fn early_reflections(
         // weighted by the source directivity on the outgoing first leg.
         let mut amp = [1.0 / total_distance; 7];
         for &si in path.iter() {
-            let m = materials.get(surfaces[si].material).cloned().unwrap_or_default();
+            let m = materials
+                .get(surfaces[si].material)
+                .cloned()
+                .unwrap_or_default();
             for b in 0..7 {
                 amp[b] *= (1.0 - m.absorption[b]).clamp(0.0, 1.0).sqrt();
             }
         }
         let first_leg_dir = reflection_points[0].sub(source).normalized();
-        let dg = crate::geom::directivity_gain(directivity, first_leg_dir, Vec3::new(1.0, 0.0, 0.0));
+        let dg =
+            crate::geom::directivity_gain(directivity, first_leg_dir, Vec3::new(1.0, 0.0, 0.0));
         for a in amp.iter_mut() {
             *a *= dg;
         }
@@ -173,7 +177,18 @@ pub fn early_reflections(
                     continue; // no immediate re-reflection of the same plane
                 }
                 path.push(next);
-                recurse(room, source, listener, materials, order + 1, max_order, path, out, speed, directivity);
+                recurse(
+                    room,
+                    source,
+                    listener,
+                    materials,
+                    order + 1,
+                    max_order,
+                    path,
+                    out,
+                    speed,
+                    directivity,
+                );
                 path.pop();
             }
         }
@@ -182,11 +197,26 @@ pub fn early_reflections(
     let mut path = Vec::new();
     for first in 0..surfaces.len() {
         path.push(first);
-        recurse(room, source, listener, materials, 1, max_order, &mut path, &mut out, speed_of_sound, directivity);
+        recurse(
+            room,
+            source,
+            listener,
+            materials,
+            1,
+            max_order,
+            &mut path,
+            &mut out,
+            speed_of_sound,
+            directivity,
+        );
         path.pop();
     }
 
-    out.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out
 }
 

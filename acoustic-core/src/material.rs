@@ -47,7 +47,12 @@ impl Default for Material {
 impl Material {
     /// Sanitised constructor: every coefficient is clamped to `[0, 1]` and NaN
     /// is treated as `0`.
-    pub fn sanitized(name: String, absorption: [f64; 7], scattering: [f64; 7], transmission: [f64; 7]) -> Self {
+    pub fn sanitized(
+        name: String,
+        absorption: [f64; 7],
+        scattering: [f64; 7],
+        transmission: [f64; 7],
+    ) -> Self {
         let mut a = [0.0; 7];
         let mut s = [0.0; 7];
         let mut t = [0.0; 7];
@@ -56,7 +61,12 @@ impl Material {
             s[i] = clamp01(scattering[i]);
             t[i] = clamp01(transmission[i]);
         }
-        Material { name, absorption: a, scattering: s, transmission: t }
+        Material {
+            name,
+            absorption: a,
+            scattering: s,
+            transmission: t,
+        }
     }
 
     /// Mean absorption across bands (broadband).
@@ -95,50 +105,67 @@ pub fn preset(name: &str) -> Material {
         };
     }
     match name {
-        "concrete" => mat!("concrete",
+        "concrete" => mat!(
+            "concrete",
             [0.01, 0.01, 0.02, 0.02, 0.02, 0.03, 0.03],
             [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
-            [0.0; 7]),
-        "brick" => mat!("brick",
+            [0.0; 7]
+        ),
+        "brick" => mat!(
+            "brick",
             [0.03, 0.03, 0.03, 0.04, 0.05, 0.07, 0.07],
             [0.1; 7],
-            [0.0; 7]),
-        "drywall" => mat!("drywall",
+            [0.0; 7]
+        ),
+        "drywall" => mat!(
+            "drywall",
             [0.08, 0.09, 0.10, 0.08, 0.06, 0.05, 0.04],
             [0.1; 7],
-            [0.0; 7]),
-        "glass" => mat!("glass",
+            [0.0; 7]
+        ),
+        "glass" => mat!(
+            "glass",
             [0.18, 0.06, 0.04, 0.03, 0.02, 0.02, 0.02],
             [0.05; 7],
-            [0.0; 7]),
-        "hardwood" => mat!("hardwood",
+            [0.0; 7]
+        ),
+        "hardwood" => mat!(
+            "hardwood",
             [0.15, 0.11, 0.10, 0.07, 0.06, 0.06, 0.05],
             [0.2; 7],
-            [0.0; 7]),
-        "carpet" => mat!("carpet",
+            [0.0; 7]
+        ),
+        "carpet" => mat!(
+            "carpet",
             [0.08, 0.24, 0.57, 0.69, 0.71, 0.73, 0.73],
             [0.6; 7],
-            [0.0; 7]),
-        "mineral-wool" => mat!("mineral-wool",
+            [0.0; 7]
+        ),
+        "mineral-wool" => mat!(
+            "mineral-wool",
             [0.16, 0.43, 0.74, 0.96, 1.00, 1.00, 1.00],
             [0.5; 7],
-            [0.0; 7]),
-        "diffuser" => mat!("diffuser",
+            [0.0; 7]
+        ),
+        "diffuser" => mat!(
+            "diffuser",
             [0.10, 0.10, 0.12, 0.14, 0.16, 0.18, 0.20],
             [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
-            [0.0; 7]),
-        "bass-trap" => mat!("bass-trap",
+            [0.0; 7]
+        ),
+        "bass-trap" => mat!(
+            "bass-trap",
             [0.90, 0.95, 0.98, 0.99, 1.00, 1.00, 1.00],
             [0.5; 7],
-            [0.0; 7]),
-        "door" => mat!("door",
+            [0.0; 7]
+        ),
+        "door" => mat!(
+            "door",
             [0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.20],
             [0.1; 7],
-            [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35]),
-        "open-aperture" => mat!("open-aperture",
-            [0.05; 7],
-            [0.0; 7],
-            [1.0; 7]),
+            [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35]
+        ),
+        "open-aperture" => mat!("open-aperture", [0.05; 7], [0.0; 7], [1.0; 7]),
         _ => Material::default(),
     }
 }
@@ -146,8 +173,17 @@ pub fn preset(name: &str) -> Material {
 /// All preset names (for the UI material library).
 pub fn preset_names() -> Vec<&'static str> {
     vec![
-        "concrete", "brick", "drywall", "glass", "hardwood", "carpet",
-        "mineral-wool", "diffuser", "bass-trap", "door", "open-aperture",
+        "concrete",
+        "brick",
+        "drywall",
+        "glass",
+        "hardwood",
+        "carpet",
+        "mineral-wool",
+        "diffuser",
+        "bass-trap",
+        "door",
+        "open-aperture",
     ]
 }
 

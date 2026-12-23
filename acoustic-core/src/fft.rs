@@ -12,11 +12,17 @@ pub struct Cplx {
 impl Cplx {
     #[inline]
     fn add(self, o: Cplx) -> Cplx {
-        Cplx { re: self.re + o.re, im: self.im + o.im }
+        Cplx {
+            re: self.re + o.re,
+            im: self.im + o.im,
+        }
     }
     #[inline]
     fn sub(self, o: Cplx) -> Cplx {
-        Cplx { re: self.re - o.re, im: self.im - o.im }
+        Cplx {
+            re: self.re - o.re,
+            im: self.im - o.im,
+        }
     }
     #[inline]
     fn mul(self, o: Cplx) -> Cplx {
@@ -54,7 +60,10 @@ pub fn fft(x: &mut [Cplx]) {
     let mut len = 2usize;
     while len <= n {
         let ang = -2.0 * PI / len as f64;
-        let wlen = Cplx { re: ang.cos(), im: ang.sin() };
+        let wlen = Cplx {
+            re: ang.cos(),
+            im: ang.sin(),
+        };
         for i in (0..n).step_by(len) {
             let mut w = Cplx { re: 1.0, im: 0.0 };
             for k in 0..len / 2 {
@@ -84,7 +93,9 @@ pub fn magnitude_spectrum_db(signal: &[f64], sample_rate: f64) -> (Vec<f64>, Vec
         .collect();
     fft(&mut buf);
     let nyquist = n / 2;
-    let freqs: Vec<f64> = (0..nyquist).map(|i| i as f64 * sample_rate / n as f64).collect();
+    let freqs: Vec<f64> = (0..nyquist)
+        .map(|i| i as f64 * sample_rate / n as f64)
+        .collect();
     let mags: Vec<f64> = (0..nyquist)
         .map(|i| {
             let m = buf[i].mag() / n as f64;
@@ -104,7 +115,9 @@ mod tests {
         let sr = 48000.0;
         let n = 4096;
         let f = 1000.0;
-        let sig: Vec<f64> = (0..n).map(|i| (2.0 * PI * f * i as f64 / sr).sin()).collect();
+        let sig: Vec<f64> = (0..n)
+            .map(|i| (2.0 * PI * f * i as f64 / sr).sin())
+            .collect();
         let (freqs, mags) = magnitude_spectrum_db(&sig, sr);
         // Find peak bin.
         let peak = freqs
@@ -113,6 +126,9 @@ mod tests {
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
             .map(|(&fr, _)| fr)
             .unwrap();
-        assert!((peak - f).abs() < sr / n as f64 * 2.0, "peak at {peak}, expected {f}");
+        assert!(
+            (peak - f).abs() < sr / n as f64 * 2.0,
+            "peak at {peak}, expected {f}"
+        );
     }
 }

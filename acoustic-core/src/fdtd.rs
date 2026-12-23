@@ -94,16 +94,20 @@ impl Fdtd2D {
     /// Inject a pressure sample at the cell nearest `(x, y)` (metres, world
     /// space). Multiple calls accumulate until the next `step`.
     pub fn inject(&mut self, x: f64, y: f64, value: f64) {
-        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1) as usize;
-        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1)
+            as usize;
+        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1)
+            as usize;
         let idx = self.idx(i, j);
         self.source[idx] += value;
     }
 
     /// Read the pressure at the cell nearest `(x, y)`.
     pub fn probe(&self, x: f64, y: f64) -> f64 {
-        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1) as usize;
-        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1)
+            as usize;
+        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1)
+            as usize;
         self.p[self.idx(i, j)]
     }
 
@@ -215,11 +219,7 @@ impl Fdtd3D {
     }
 
     pub fn inject(&mut self, i: usize, j: usize, k: usize, value: f64) {
-        let n = self.idx(
-            i.min(self.nx - 1),
-            j.min(self.ny - 1),
-            k.min(self.nz - 1),
-        );
+        let n = self.idx(i.min(self.nx - 1), j.min(self.ny - 1), k.min(self.nz - 1));
         self.source[n] += value;
     }
 
@@ -232,14 +232,39 @@ impl Fdtd3D {
                 for i in 0..self.nx {
                     let cur = self.p[self.idx(i, j, k)];
                     let prev = self.p_prev[self.idx(i, j, k)];
-                    let xm = if i == 0 { cur - self.g[0] * coef * (cur - prev) } else { self.p[self.idx(i - 1, j, k)] };
-                    let xp = if i == self.nx - 1 { cur + self.g[1] * coef * (cur - prev) } else { self.p[self.idx(i + 1, j, k)] };
-                    let ym = if j == 0 { cur - self.g[2] * coef * (cur - prev) } else { self.p[self.idx(i, j - 1, k)] };
-                    let yp = if j == self.ny - 1 { cur + self.g[3] * coef * (cur - prev) } else { self.p[self.idx(i, j + 1, k)] };
-                    let zm = if k == 0 { cur - self.g[4] * coef * (cur - prev) } else { self.p[self.idx(i, j, k - 1)] };
-                    let zp = if k == self.nz - 1 { cur + self.g[5] * coef * (cur - prev) } else { self.p[self.idx(i, j, k + 1)] };
+                    let xm = if i == 0 {
+                        cur - self.g[0] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i - 1, j, k)]
+                    };
+                    let xp = if i == self.nx - 1 {
+                        cur + self.g[1] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i + 1, j, k)]
+                    };
+                    let ym = if j == 0 {
+                        cur - self.g[2] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i, j - 1, k)]
+                    };
+                    let yp = if j == self.ny - 1 {
+                        cur + self.g[3] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i, j + 1, k)]
+                    };
+                    let zm = if k == 0 {
+                        cur - self.g[4] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i, j, k - 1)]
+                    };
+                    let zp = if k == self.nz - 1 {
+                        cur + self.g[5] * coef * (cur - prev)
+                    } else {
+                        self.p[self.idx(i, j, k + 1)]
+                    };
                     let lap = xm + xp + ym + yp + zm + zp - 6.0 * cur;
-                    next[self.idx(i, j, k)] = 2.0 * cur - prev + c2 * lap + self.source[self.idx(i, j, k)];
+                    next[self.idx(i, j, k)] =
+                        2.0 * cur - prev + c2 * lap + self.source[self.idx(i, j, k)];
                 }
             }
         }
@@ -255,7 +280,11 @@ mod tests {
 
     #[test]
     fn cfl_is_stable() {
-        let cfg = FdtdConfig { nx: 40, ny: 40, ..Default::default() };
+        let cfg = FdtdConfig {
+            nx: 40,
+            ny: 40,
+            ..Default::default()
+        };
         let mut f = Fdtd2D::new(&cfg);
         f.inject(2.0, 2.0, 1.0);
         // Run long enough for the wave to propagate across the grid.
@@ -269,7 +298,11 @@ mod tests {
 
     #[test]
     fn probe_sees_excitation() {
-        let cfg = FdtdConfig { nx: 40, ny: 40, ..Default::default() };
+        let cfg = FdtdConfig {
+            nx: 40,
+            ny: 40,
+            ..Default::default()
+        };
         let mut f = Fdtd2D::new(&cfg);
         f.inject(2.0, 2.0, 1.0);
         f.step();

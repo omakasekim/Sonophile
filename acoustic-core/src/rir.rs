@@ -87,7 +87,13 @@ fn apply_delay(buf: &[f64], delay_samples: f64) -> Vec<f64> {
     let n = buf.len();
     let i0 = delay_samples.floor() as isize;
     let frac = delay_samples - i0 as f64;
-    let at = |idx: isize| if idx >= 0 && (idx as usize) < n { buf[idx as usize] } else { 0.0 };
+    let at = |idx: isize| {
+        if idx >= 0 && (idx as usize) < n {
+            buf[idx as usize]
+        } else {
+            0.0
+        }
+    };
     (0..n as isize)
         .map(|k| {
             let a = at(k - i0);
@@ -167,7 +173,9 @@ fn modal_low_band(
     n: usize,
 ) -> (Vec<f64>, Vec<f64>) {
     let src_rate = 1.0 / fdtd_dt.max(1e-9);
-    let len = ((fdtd_low.len() as f64 / src_rate) * sr).round().clamp(0.0, n as f64) as usize;
+    let len = ((fdtd_low.len() as f64 / src_rate) * sr)
+        .round()
+        .clamp(0.0, n as f64) as usize;
     let mut modal = resample_linear(fdtd_low, src_rate, sr, n);
     if len < 2 {
         return (vec![0.0; n], vec![1.0; n]);
@@ -203,7 +211,11 @@ fn modal_low_band(
     let geo: Vec<f64> = early.iter().zip(late).map(|(a, b)| a + b).collect();
     let target = low_energy(&geo);
     let have = low_energy(&modal);
-    let k = if have > 1e-30 && target.is_finite() { (target / have).sqrt() } else { 0.0 };
+    let k = if have > 1e-30 && target.is_finite() {
+        (target / have).sqrt()
+    } else {
+        0.0
+    };
     for v in modal.iter_mut() {
         *v *= k;
     }
@@ -289,10 +301,27 @@ pub fn synthesize_rir(
 
     // --- Modal (FDTD) low band ---
     let rt_low = {
-        let rts: Vec<f64> = band_rt[..2].iter().copied().filter(|r| r.is_finite() && *r > 0.01).collect();
-        if rts.is_empty() { fallback_rt } else { rts.iter().sum::<f64>() / rts.len() as f64 }
+        let rts: Vec<f64> = band_rt[..2]
+            .iter()
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.01)
+            .collect();
+        if rts.is_empty() {
+            fallback_rt
+        } else {
+            rts.iter().sum::<f64>() / rts.len() as f64
+        }
     };
-    let (modal, takeover) = modal_low_band(fdtd_low, fdtd_dt, &early_mono, &late_a, opts.crossover_freq, rt_low, sr, n);
+    let (modal, takeover) = modal_low_band(
+        fdtd_low,
+        fdtd_dt,
+        &early_mono,
+        &late_a,
+        opts.crossover_freq,
+        rt_low,
+        sr,
+        n,
+    );
 
     // --- Crossover combine ---
     let combine = |early: &mut [f64], late: &[f64], low: &[f64]| -> Vec<f64> {
@@ -390,8 +419,8 @@ mod tests {
         assert!((d[12] - 0.75).abs() < 1e-12, "d[12] = {}", d[12]);
         assert!((d[13] - 0.25).abs() < 1e-12, "d[13] = {}", d[13]);
         assert!(d[11].abs() < 1e-12, "d[11] = {}", d[11]);
-        let centroid: f64 = d.iter().enumerate().map(|(i, v)| i as f64 * v).sum::<f64>()
-            / d.iter().sum::<f64>();
+        let centroid: f64 =
+            d.iter().enumerate().map(|(i, v)| i as f64 * v).sum::<f64>() / d.iter().sum::<f64>();
         assert!((centroid - 12.25).abs() < 1e-12, "centroid {centroid}");
     }
 
