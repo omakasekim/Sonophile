@@ -1,7 +1,7 @@
 {
   "name": "sonophile",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "Real-time 3D spatial audio, room acoustics physics simulator, wave-field visualizer and convolution auralization studio.",
   "scripts": {
