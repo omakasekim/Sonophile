@@ -3,7 +3,6 @@
 
 use crate::geom::{Ray, Surface, Vec3};
 use crate::material::Material;
-use crate::prng::Rng;
 use crate::room::RoomGeometry;
 
 /// One early specular reflection arrival.
@@ -68,6 +67,7 @@ pub fn early_reflections(
     max_order: u32,
     speed_of_sound: f64,
     directivity: &str,
+    air_db_per_m: &[f64; 7],
 ) -> Vec<EarlyReflection> {
     let surfaces = &room.surfaces;
     let mut out: Vec<EarlyReflection> = Vec::new();
@@ -84,17 +84,49 @@ pub fn early_reflections(
         out: &mut Vec<EarlyReflection>,
         speed: f64,
         directivity: &str,
+        air: &[f64; 7],
     ) {
         let surfaces = &room.surfaces;
-        // Build image chain.
+        // Build the image chain. Each surface can only mirror an image that
+        // lies in front of it; otherwise no longer path can start this way.
         let mut img = source;
         let mut images: Vec<Vec3> = Vec::with_capacity(path.len());
         for &si in path.iter() {
-            img = reflect_point(img, &surfaces[si]);
+            let s = &surfaces[si];
+            if img.sub(s.vertices[0]).dot(s.normal) <= 1e-9 {
+                return;
+            }
+            img = reflect_point(img, s);
             images.push(img);
         }
-        // Unwind from the listener.
-        let mut target = listener;
+        // This path may be blocked while a longer one through the same images
+        // is not, so always go on to the next order.
+        if order < max_order {
+            for next in 0..surfaces.len() {
+                if path.last() != Some(&next) {
+                    path.push(next);
+                    recurse(
+                        room,
+                        source,
+                        listener,
+                        materials,
+                        order + 1,
+                        max_order,
+                        path,
+                        out,
+                        speed,
+                        directivity,
+                        air,
+                    );
+                    path.pop();
+                }
+            }
+        }
+        // Unwind from the listener, moved by about a micrometre: a path that
+        // meets an edge exactly would otherwise be lost, or found once for
+        // each order of its walls. Distances use the true position.
+        let aim = listener.add(Vec3::new(1.37e-6, 0.71e-6, 1.13e-6));
+        let mut target = aim;
         let mut reflection_points: Vec<Vec3> = Vec::with_capacity(path.len());
         let mut valid = true;
         for j in (0..path.len()).rev() {
@@ -104,11 +136,12 @@ pub fn early_reflections(
                 dir: target.sub(images[j]),
             };
             match surfaces[si].intersect(&ray, true) {
-                Some(h) => {
+                // The bounce lies between the image and the target (t < 1).
+                Some(h) if h.t < 1.0 => {
                     reflection_points.push(h.point);
                     target = h.point;
                 }
-                None => {
+                _ => {
                     valid = false;
                     break;
                 }
@@ -120,29 +153,23 @@ pub fn early_reflections(
         // Full path: source → r1 → r2 → … → rk → listener (r_k is first pushed).
         reflection_points.reverse(); // now r1, r2, ..., rk
                                      // Occlusion: each leg must be unobstructed.
-        let mut total_distance = 0.0;
         let mut prev = source;
-        let mut legs_ok = true;
         for (idx, &rp) in reflection_points.iter().enumerate() {
-            total_distance += rp.sub(prev).len();
-            if occluded(prev, rp, surfaces, &path[idx..]) {
-                legs_ok = false;
-                break;
+            if occluded(prev, rp, surfaces, &path[idx.saturating_sub(1)..=idx]) {
+                return;
             }
             prev = rp;
         }
-        if !legs_ok {
+        if occluded(prev, aim, surfaces, &path[path.len() - 1..]) {
             return;
         }
-        total_distance += listener.sub(prev).len();
-        if occluded(prev, listener, surfaces, &[]) {
-            return;
-        }
+        let total_distance = images[images.len() - 1].sub(listener).len();
         if total_distance <= 1e-9 {
             return;
         }
 
-        // Per-band amplitude: distance attenuation × ∏ sqrt(1 − α) per bounce,
+        // Per-band amplitude: distance and air attenuation × the
+        // square root of the energy each bounce leaves in the room,
         // weighted by the source directivity on the outgoing first leg.
         let mut amp = [1.0 / total_distance; 7];
         for &si in path.iter() {
@@ -150,15 +177,15 @@ pub fn early_reflections(
                 .get(surfaces[si].material)
                 .cloned()
                 .unwrap_or_default();
-            for b in 0..7 {
-                amp[b] *= (1.0 - m.absorption[b]).clamp(0.0, 1.0).sqrt();
+            for (b, a) in amp.iter_mut().enumerate() {
+                *a *= m.reflected_energy(b).sqrt();
             }
         }
         let first_leg_dir = reflection_points[0].sub(source).normalized();
         let dg =
             crate::geom::directivity_gain(directivity, first_leg_dir, Vec3::new(1.0, 0.0, 0.0));
-        for a in amp.iter_mut() {
-            *a *= dg;
+        for (a, db) in amp.iter_mut().zip(air) {
+            *a *= dg * 10.0_f64.powf(-db * total_distance / 20.0);
         }
         let dir = images[images.len() - 1].sub(listener).normalized();
         out.push(EarlyReflection {
@@ -170,28 +197,6 @@ pub fn early_reflections(
             surface_path: path.clone(),
             reflection_points: reflection_points.clone(),
         });
-
-        if order < max_order {
-            for next in 0..surfaces.len() {
-                if path.last() == Some(&next) {
-                    continue; // no immediate re-reflection of the same plane
-                }
-                path.push(next);
-                recurse(
-                    room,
-                    source,
-                    listener,
-                    materials,
-                    order + 1,
-                    max_order,
-                    path,
-                    out,
-                    speed,
-                    directivity,
-                );
-                path.pop();
-            }
-        }
     }
 
     let mut path = Vec::new();
@@ -208,6 +213,7 @@ pub fn early_reflections(
             &mut out,
             speed_of_sound,
             directivity,
+            air_db_per_m,
         );
         path.pop();
     }
@@ -220,11 +226,7 @@ pub fn early_reflections(
     out
 }
 
-/// Compute the arrival time of the direct path and the ITDG (first reflection).
-pub fn direct_arrival(source: Vec3, listener: Vec3, speed_of_sound: f64) -> f64 {
-    source.sub(listener).len() / speed_of_sound
+/// Is there an unobstructed straight line between the two points?
+pub fn line_of_sight(room: &RoomGeometry, a: Vec3, b: Vec3) -> bool {
+    !occluded(a, b, &room.surfaces, &[])
 }
-
-/// Stochastic ray tracing entry point (delegated to the ray-tracer module).
-#[allow(dead_code)]
-pub fn _unused(_r: &mut Rng) {}

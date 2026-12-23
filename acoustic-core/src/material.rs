@@ -69,6 +69,23 @@ impl Material {
         }
     }
 
+    /// The same material with every coefficient clamped to `[0, 1]`.
+    pub fn clamped(self) -> Self {
+        Self::sanitized(
+            self.name,
+            self.absorption,
+            self.scattering,
+            self.transmission,
+        )
+    }
+
+    /// Share of the incident energy in `band` that stays in the room:
+    /// neither absorbed nor transmitted, `(1 - alpha)(1 - t)`.
+    pub fn reflected_energy(&self, band: usize) -> f64 {
+        (1.0 - self.absorption[band]).clamp(0.0, 1.0)
+            * (1.0 - self.transmission[band]).clamp(0.0, 1.0)
+    }
+
     /// Mean absorption across bands (broadband).
     pub fn mean_absorption(&self) -> f64 {
         self.absorption.iter().sum::<f64>() / N_BANDS as f64

@@ -284,7 +284,7 @@ pub fn directivity_gain(pattern: &str, dir: Vec3, forward: Vec3) -> f64 {
     let cos_theta = dir.dot(forward).clamp(-1.0, 1.0);
     match pattern {
         "cardioid" => 0.5 * (1.0 + cos_theta),
-        "supercardioid" => (0.37 + 0.63 * cos_theta).max(0.0),
+        "supercardioid" => (0.37 + 0.63 * cos_theta).abs(), // with its rear lobe
         "cone" => (cos_theta * 0.5 + 0.5).powi(4),
         // omnidirectional and anything unknown → uniform radiation.
         _ => 1.0,

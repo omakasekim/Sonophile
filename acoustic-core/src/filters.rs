@@ -87,6 +87,12 @@ impl Biquad {
         Self::rbj(f, sr, q, "bandpass")
     }
 
+    /// Second-order all-pass: the sum of the LR4 low-pass and high-pass at `f`.
+    pub fn allpass(f: f64, sr: f64) -> Self {
+        let lp = Self::rbj(f, sr, std::f64::consts::FRAC_1_SQRT_2, "lowpass");
+        Biquad::new(lp.a2, lp.a1, 1.0, lp.a1, lp.a2)
+    }
+
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -119,34 +125,43 @@ pub fn lr4_highpass_apply(buf: &mut [f64], fc: f64, sr: f64) {
     }
 }
 
-/// Generate a band-limited noise tail with an exponential decay `e^(−t·6.9078/RT60)`
-/// for a single octave band and accumulate it into `out`.
-pub fn add_band_noise_tail(
-    out: &mut [f64],
-    center: f64,
-    rt60: f64,
-    sr: f64,
-    rng: &mut crate::prng::Rng,
-) {
-    let mut bp = Biquad::bandpass(center, sr, 1.41);
-    let decay = if rt60.is_finite() && rt60 > 0.001 {
-        6.9078 / rt60
-    } else {
-        0.0
-    };
-    for (n, s) in out.iter_mut().enumerate() {
-        // White noise.
-        let noise = rng.next_f64() * 2.0 - 1.0;
-        let filtered = bp.process(noise);
-        let t = n as f64 / sr;
-        *s += filtered * (-decay * t).exp();
+/// Crossover frequencies between the seven octave bands: the band edges
+/// `centre x sqrt(2)`.
+fn band_edges(sr: f64) -> impl Iterator<Item = (usize, f64)> {
+    crate::material::OCTAVE_BANDS_HZ[..6]
+        .iter()
+        .map(|c| c * std::f64::consts::SQRT_2)
+        .enumerate()
+        .filter(move |(_, f)| *f < 0.45 * sr)
+}
+
+/// Keep only octave band `band` of `buf`. The lowest band reaches down to DC
+/// and the highest up to Nyquist, and the seven outputs add up to an all-pass
+/// version of the input: equal band gains give an exactly flat response.
+pub fn octave_band_apply(buf: &mut [f64], band: usize, sr: f64) {
+    let mut top = 0;
+    for (k, fc) in band_edges(sr) {
+        top = k + 1;
+        match k.cmp(&band) {
+            std::cmp::Ordering::Less => lr4_highpass_apply(buf, fc, sr),
+            std::cmp::Ordering::Equal => lr4_lowpass_apply(buf, fc, sr),
+            std::cmp::Ordering::Greater => {
+                // Phase of the crossovers this band does not pass through.
+                let mut ap = Biquad::allpass(fc, sr);
+                for s in buf.iter_mut() {
+                    *s = ap.process(*s);
+                }
+            }
+        }
+    }
+    if band > top {
+        buf.fill(0.0); // the band lies above Nyquist
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prng::Rng;
 
     #[test]
     fn lowpass_attenuates_high_freq() {
@@ -165,13 +180,38 @@ mod tests {
     }
 
     #[test]
-    fn noise_tail_decays() {
-        let sr = 48000.0;
-        let n = 48000;
-        let mut buf = vec![0.0; n];
-        add_band_noise_tail(&mut buf, 1000.0, 0.5, sr, &mut Rng::new(1));
-        let early: f64 = buf[..4800].iter().map(|v| v.abs()).sum();
-        let late: f64 = buf[n - 4800..].iter().map(|v| v.abs()).sum();
-        assert!(early > late);
+    fn octave_bands_add_up_to_a_flat_response_and_separate() {
+        for sr in [48_000.0, 44_100.0, 8_000.0] {
+            let n = 1 << 14;
+            let mut sum = vec![0.0; n];
+            for b in 0..7 {
+                let mut x = vec![0.0; n];
+                x[0] = 1.0;
+                octave_band_apply(&mut x, b, sr);
+                sum.iter_mut().zip(&x).for_each(|(s, v)| *s += v);
+                // -4 dB at its own centre (two LR4 edges half an octave
+                // away), below -20 dB two octaves lower.
+                let gain = |f: f64| {
+                    let w = 2.0 * std::f64::consts::PI * f / sr;
+                    let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+                        (re + v * (w * i as f64).cos(), im + v * (w * i as f64).sin())
+                    });
+                    20.0 * f64::hypot(re, im).max(1e-9).log10()
+                };
+                let c = crate::material::OCTAVE_BANDS_HZ[b];
+                if c < 0.4 * sr {
+                    assert!(
+                        gain(c) > -4.5 && gain(c) < 0.1,
+                        "sr {sr} band {b}: {}",
+                        gain(c)
+                    );
+                    assert!(b == 0 || gain(c / 4.0) < -20.0);
+                }
+            }
+            let (f, db) = crate::fft::impulse_response_db(&sum, sr, 200);
+            for (f, db) in f.iter().zip(&db) {
+                assert!(db.abs() < 0.01, "sr {sr}, {f} Hz: {db} dB");
+            }
+        }
     }
 }

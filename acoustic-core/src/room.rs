@@ -92,6 +92,8 @@ impl RoomSpec {
 pub struct RoomGeometry {
     pub surfaces: Vec<Surface>,
     pub bounds: Aabb,
+    /// Volume taken up by furniture boxes (m^3).
+    pub furniture_volume: f64,
 }
 
 fn wall_normal(p0: Point2, p1: Point2) -> Vec3 {
@@ -268,8 +270,10 @@ impl RoomGeometry {
             }
         }
 
-        // Walls (with apertures).
+        // Walls (with apertures). Normals must point into the room whichever
+        // way round the footprint was drawn.
         let n = spec.floorplan.len();
+        let clockwise = footprint_area(&spec.floorplan) < 0.0;
         for i in 0..n {
             let p0 = spec.floorplan[i];
             let p1 = spec.floorplan[(i + 1) % n];
@@ -279,48 +283,66 @@ impl RoomGeometry {
                     wall_apertures.push(a.clone());
                 }
             }
-            surfaces.extend(build_wall_panels(
-                p0,
-                p1,
-                h,
-                spec.wall_material,
-                &wall_apertures,
-            ));
+            let mut panels = build_wall_panels(p0, p1, h, spec.wall_material, &wall_apertures);
+            if clockwise {
+                for s in panels.iter_mut() {
+                    s.normal = s.normal.neg();
+                    s.vertices.reverse();
+                }
+            }
+            surfaces.extend(panels);
         }
 
         // Furniture.
+        let mut furniture_volume = 0.0;
         for b in &spec.furniture {
-            let faces = build_box_faces(b, h);
-            for f in &faces {
-                for v in &f.vertices {
-                    bounds.include(*v);
-                }
-            }
-            surfaces.extend(faces);
+            surfaces.extend(build_box_faces(b, h));
+            furniture_volume += b.w.max(0.0) * b.d.max(0.0) * b.h.clamp(0.0, h);
         }
 
-        RoomGeometry { surfaces, bounds }
+        RoomGeometry {
+            surfaces,
+            bounds,
+            furniture_volume,
+        }
     }
 
-    /// Total absorbing surface area (area-weighted mean absorption), used to
-    /// estimate broadband RT60 via Sabine when ray tracing is disabled.
+    /// Total surface area (m^2).
     pub fn total_area(&self) -> f64 {
         self.surfaces.iter().map(|s| s.area()).sum()
     }
 
-    /// Volume (used by Sabine: `V = A_floor · height` for prismatic rooms; here
-    /// we integrate the footprint area).
+    /// Air volume (m^3): footprint area x height, less the furniture.
     pub fn volume(&self) -> f64 {
-        // Approximate via the floor area (largest horizontal surface) × height.
-        let mut floor_area = 0.0_f64;
-        for s in &self.surfaces {
-            if s.normal.z.abs() > 0.99 && s.normal.z > 0.0 {
-                floor_area = floor_area.max(s.area());
-            }
-        }
-        let h = self.bounds.max.z - self.bounds.min.z;
-        floor_area * h.max(0.1)
+        let floor_area = self
+            .surfaces
+            .iter()
+            .filter(|s| s.normal.z > 0.99)
+            .map(|s| s.area())
+            .fold(0.0_f64, f64::max);
+        let gross = floor_area * (self.bounds.max.z - self.bounds.min.z).max(0.1);
+        (gross - self.furniture_volume).max(0.05 * gross)
     }
+
+    /// Is `p` strictly inside the footprint and between floor and ceiling?
+    pub fn contains(&self, p: Vec3) -> bool {
+        let floor = match self.surfaces.first() {
+            Some(f) => f,
+            None => return false,
+        };
+        p.z > self.bounds.min.z
+            && p.z < self.bounds.max.z
+            && crate::geom::point_in_polygon(&floor.vertices, &floor.normal, p)
+    }
+}
+
+/// Signed area of a footprint (positive when counter-clockwise).
+pub fn footprint_area(p: &[Point2]) -> f64 {
+    let n = p.len();
+    (0..n)
+        .map(|i| p[i].x * p[(i + 1) % n].y - p[(i + 1) % n].x * p[i].y)
+        .sum::<f64>()
+        / 2.0
 }
 
 /// Air absorption coefficient (dB/m) per octave band using the ISO 9613-1
@@ -331,7 +353,7 @@ pub fn air_absorption_db_per_m(temp_c: f64, humidity: f64, band: usize) -> f64 {
     let h_rel = humidity.clamp(0.0, 100.0);
     // Saturation pressure of water vapour (Buck approximation).
     let psat = 6.1121 * ((18.678 - temp_c / 234.5) * (temp_c / (257.14 + temp_c))).exp() * 100.0;
-    let h = h_rel * psat / 101325.0; // molar fraction-ish
+    let h = h_rel * psat / 101325.0; // molar concentration in %
     let fr_o = 24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h);
     let fr_n = (t_k / 293.15).powf(-0.5)
         * (9.0 + 280.0 * h * (-4.170 * ((t_k / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
@@ -350,16 +372,23 @@ pub fn air_absorption_db_per_m(temp_c: f64, humidity: f64, band: usize) -> f64 {
     }
 }
 
-/// Sabine RT60 estimate per band (s): `0.161 · V / Σ(Sᵢ αᵢ)`.
-pub fn sabine_rt60(room: &RoomGeometry, materials: &[Material], band: usize) -> f64 {
-    let mut a = 0.0;
+/// Sabine RT60 per band (s) with air absorption (ISO 354):
+/// `0.161 V / (sum(S_i a_i) + 4 m V)`. Energy transmitted through a surface
+/// counts as absorbed. `air_db_per_m` is the air absorption in that band.
+pub fn sabine_rt60(
+    room: &RoomGeometry,
+    materials: &[Material],
+    band: usize,
+    air_db_per_m: f64,
+) -> f64 {
+    let band = band.min(N_BANDS - 1);
+    let v = room.volume();
+    let mut a = 4.0 * v * air_db_per_m.max(0.0) / (10.0 * std::f64::consts::E.log10());
     for s in &room.surfaces {
         let m = materials.get(s.material).cloned().unwrap_or_default();
-        a += s.area() * m.absorption[band.min(N_BANDS - 1)];
+        a += s.area() * (1.0 - m.reflected_energy(band));
     }
-    let v = room.volume();
     if a <= 1e-9 {
-        // Purely reflective room: essentially infinite decay.
         return f64::INFINITY;
     }
     0.161 * v / a
@@ -417,8 +446,8 @@ mod tests {
         let room = RoomGeometry::build(&spec);
         let reflective = vec![crate::material::preset("concrete"); 12];
         let absorptive = vec![crate::material::preset("mineral-wool"); 12];
-        let rt_ref = sabine_rt60(&room, &reflective, 4);
-        let rt_abs = sabine_rt60(&room, &absorptive, 4);
+        let rt_ref = sabine_rt60(&room, &reflective, 4, 0.0);
+        let rt_abs = sabine_rt60(&room, &absorptive, 4, 0.0);
         assert!(rt_ref > rt_abs);
     }
 }

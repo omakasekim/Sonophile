@@ -1,15 +1,20 @@
-//! Hybrid room impulse response (RIR) synthesis: exact early specular arrivals
-//! (image source) + stochastic late-energy tail (7-band filtered noise with
-//! per-band decay) + low-frequency FDTD modal response, combined through a
-//! 4th-order Linkwitz–Riley crossover. Produces mono, stereo and a simplified
-//! binaural (spherical-head ITD/ILD) pair.
+//! Hybrid room impulse response (RIR) synthesis, in pressure relative to the
+//! source at 1 m in the free field:
+//!
+//! * direct sound and image-source reflections, with per-band amplitudes,
+//! * a late tail of noise whose level in every band follows the energy the ray
+//!   tracer finds in the room for reflections beyond the image-source order,
+//! * a 2-D FDTD recording for the modal structure below the crossover, joined
+//!   by a 4th-order Linkwitz-Riley crossover.
+//!
+//! Produces mono, stereo and a simplified binaural (spherical-head ITD, level
+//! difference) pair. The listener faces +x; +y is on their left.
 
 use std::f64::consts::PI;
 
-use crate::filters::{add_band_noise_tail, lr4_highpass_apply, lr4_lowpass_apply};
-use crate::geom::Vec3;
+use crate::filters::{lr4_highpass_apply, lr4_lowpass_apply, octave_band_apply};
+use crate::geom::{directivity_gain, Vec3};
 use crate::image_source::EarlyReflection;
-use crate::material::{Material, OCTAVE_BANDS_HZ};
 use crate::metrics::band_rt60_from_histogram;
 use crate::prng::Rng;
 use crate::ray_tracer::RayTraceResult;
@@ -24,11 +29,16 @@ pub struct RirOptions {
     pub decay_length: f64,
     pub crossover_freq: f64,
     pub seed: u64,
-    /// Ratio of total late-tail energy to total early-reflection energy.
-    pub late_energy_ratio: f64,
     pub normalize: bool,
-    /// Listener head azimuth for the binaural pair (degrees).
-    pub source_azimuth_deg: f64,
+    /// Source direction for the binaural pair in degrees, clockwise from the
+    /// front. `None` takes it from the source and listener positions.
+    pub source_azimuth_deg: Option<f64>,
+    /// Source directivity pattern; the source faces +x.
+    pub directivity: String,
+    /// Air absorption per band (dB/m).
+    pub air_db_per_m: [f64; 7],
+    /// Is there a clear line from source to listener?
+    pub direct_visible: bool,
 }
 
 impl Default for RirOptions {
@@ -38,9 +48,11 @@ impl Default for RirOptions {
             decay_length: 3.0,
             crossover_freq: 300.0,
             seed: 0xc0ffee,
-            late_energy_ratio: 2.0,
             normalize: true,
-            source_azimuth_deg: 0.0,
+            source_azimuth_deg: None,
+            directivity: "omnidirectional".into(),
+            air_db_per_m: [0.0; 7],
+            direct_visible: true,
         }
     }
 }
@@ -50,6 +62,9 @@ impl Default for RirOptions {
 pub struct RirBuffers {
     pub sample_rate: f64,
     pub length: usize,
+    /// Factor the samples were multiplied by for the 0.98 peak; divide by it
+    /// to get pressure relative to the source at 1 m.
+    pub gain: f64,
     pub mono: Vec<f32>,
     pub stereo_l: Vec<f32>,
     pub stereo_r: Vec<f32>,
@@ -57,20 +72,23 @@ pub struct RirBuffers {
     pub binaural_r: Vec<f32>,
 }
 
-/// Equal-power stereo pan gains from a unit arrival direction (horizontal
-/// plane, `+x` = front).
+/// Equal-power stereo pan gains `(left, right)` from a unit arrival
+/// direction. Only the sideways part counts, so a source behind the listener
+/// sounds like its mirror image in front.
 fn pan_gains(dir: Vec3) -> (f64, f64) {
-    let az = dir.y.atan2(dir.x);
-    let phi = (az + PI / 2.0) * 0.5;
+    let lateral = (-dir.y).clamp(-1.0, 1.0).asin(); // positive = right
+    let phi = (lateral + PI / 2.0) * 0.5;
     (phi.cos(), phi.sin())
 }
 
 /// Spherical-head binaural parameters: `(delay_l, delay_r, gain_l, gain_r)`
-/// (delays in samples).
+/// (delays in samples) for a source `az_deg` clockwise from the front.
+/// Woodworth's delay `a/c (theta + sin theta)` with the lateral angle, so the
+/// back mirrors the front.
 fn binaural_params(az_deg: f64, sr: f64) -> (f64, f64, f64, f64) {
-    let az = az_deg.to_radians().clamp(-PI / 2.0, PI / 2.0);
+    let az = az_deg.to_radians().sin().clamp(-1.0, 1.0).asin();
     let head_r = 0.0875; // m
-    let itd = head_r / SPEED_OF_SOUND * (az + az.sin()); // s (Woodworth)
+    let itd = head_r / SPEED_OF_SOUND * (az + az.sin()); // s
     let g_contra = 0.5 + 0.5 * az.cos();
     if az >= 0.0 {
         // Source to the right: right ear ipsilateral.
@@ -121,25 +139,51 @@ fn resample_linear(src: &[f64], src_rate: f64, dst_rate: f64, dst_len: usize) ->
     out
 }
 
-/// Add a one-pole low-passed impulse (≈ `amp · lp^k`) starting at time `t`.
-fn add_lp_impulse(buf: &mut [f64], sr: f64, t: f64, amp: f64, fc: f64) {
-    let idx = (t * sr).round() as isize;
-    if idx < 0 || idx as usize >= buf.len() || amp.abs() < 1e-12 {
-        return;
-    }
-    let lp = (-2.0 * PI * fc / sr).exp().clamp(0.0, 0.999);
-    let mut v = amp;
-    let mut k = 0isize;
-    while k < 128 && idx + k < buf.len() as isize {
-        if idx + k >= 0 {
-            buf[(idx + k) as usize] += v;
+/// The late tail: noise whose expected power follows the energy that the ray
+/// tracer finds in the room. A source of strength 1 (pressure at 1 m) fills a
+/// room of volume `V` so that squared pressure arrives at `4 pi c / V` per
+/// second times the share of its energy that is still in the room.
+fn late_tail(
+    trace: &RayTraceResult,
+    band_rt: &[f64; 7],
+    volume: f64,
+    sr: f64,
+    n: usize,
+    seed: u64,
+) -> Vec<f64> {
+    let mut rng = Rng::new(seed);
+    let root3 = 3.0_f64.sqrt(); // unit variance from uniform noise
+    let white: Vec<f64> = (0..n)
+        .map(|_| (rng.next_f64() * 2.0 - 1.0) * root3)
+        .collect();
+    let per_sample = 4.0 * PI * SPEED_OF_SOUND / volume.max(1e-3) / sr;
+    let bins = trace.late.len();
+    let mut out = vec![0.0; n];
+    for b in 0..7 {
+        if bins == 0 || trace.late.iter().all(|e| e[b] <= 0.0) {
+            continue;
         }
-        v *= lp;
-        k += 1;
-        if v.abs() < 1e-9 {
-            break;
+        let mut band = white.clone();
+        octave_band_apply(&mut band, b, sr);
+        // After the last traced bin the band goes on at its own decay rate.
+        let k = (bins / 50).clamp(1, 16);
+        let end = trace.late[bins - k..].iter().map(|e| e[b]).sum::<f64>() / k as f64;
+        let end_pos = bins as f64 - k as f64 / 2.0 - 0.5;
+        let decay = 13.815_510_558 * trace.bin_duration / band_rt[b]; // per bin; 0 if RT is infinite
+        for (i, (o, w)) in out.iter_mut().zip(&band).enumerate() {
+            let pos = i as f64 / sr / trace.bin_duration - 0.5;
+            let e = if pos >= end_pos {
+                end * (-decay * (pos - end_pos)).exp()
+            } else {
+                let p = pos.max(0.0);
+                let (i0, f) = (p as usize, p.fract());
+                let (a, z) = (trace.late[i0][b], trace.late[(i0 + 1).min(bins - 1)][b]);
+                a + (z - a) * f
+            };
+            *o += w * (per_sample * e).sqrt();
         }
     }
+    out
 }
 
 /// Condition the FDTD probe recording for the crossover.
@@ -150,16 +194,16 @@ fn add_lp_impulse(buf: &mut [f64], sr: f64, t: f64, amp: f64, fc: f64) {
 /// the direct sound and reflections together and ended in a hard cut at
 /// `modal_duration`. So the recording is
 /// 1. high-passed at 20 Hz (LR4: four zeros at DC remove the ramp),
-/// 2. given the room's low-band decay: the 2-D grid has near-rigid walls and
-///    no floor or ceiling, so on its own it rings for seconds; it supplies the
-///    modal structure, the ray-traced 125/250 Hz RT60 supplies the decay rate,
+/// 2. given the room's low-band decay: the 2-D grid is rigid, so on its own it
+///    rings for ever; it supplies the modal structure, the ray-traced
+///    125/250 Hz RT60 supplies the decay rate,
 /// 3. faded out over its last quarter with a raised cosine (no click), and
 /// 4. scaled so its energy below the crossover equals that of the geometric
 ///    (image-source + tail) response below the crossover over the same
 ///    window, which the crossover then replaces with the wave-based band.
 ///
 /// Returns the conditioned band and the complementary fade-in weight with
-/// which the geometric late tail takes over the low band after the
+/// which the geometric response takes over the low band after the
 /// recording ends (so the low end still decays at the room's RT60).
 #[allow(clippy::too_many_arguments)]
 fn modal_low_band(
@@ -225,89 +269,80 @@ fn modal_low_band(
 /// Synthesize the RIR from the three hybrid components.
 ///
 /// * `early`: exact specular arrivals from the image-source solver.
-/// * `hist`: stochastic ray-traced energy histogram (late field).
+/// * `trace`: ray-traced energy decay (late field).
 /// * `fdtd_low`: recorded low-frequency pressure at the listener (one sample
 ///   per FDTD step, at rate `1/fdtd_dt`).
 #[allow(clippy::too_many_arguments)]
 pub fn synthesize_rir(
     room: &RoomGeometry,
-    materials: &[Material],
     source: Vec3,
     listener: Vec3,
     early: &[EarlyReflection],
-    hist: &RayTraceResult,
+    trace: &RayTraceResult,
     fdtd_low: &[f64],
     fdtd_dt: f64,
     opts: &RirOptions,
 ) -> RirBuffers {
     let sr = opts.sample_rate;
     let n = ((sr * opts.decay_length).round() as usize).max(1);
-    let c = SPEED_OF_SOUND;
 
-    // --- Early + direct (mono and panned) ---
+    // --- Direct sound + reflections: one impulse train per octave band ---
+    let to_source = source.sub(listener);
+    let mut arrivals: Vec<(f64, [f64; 7], Vec3)> = Vec::with_capacity(early.len() + 1);
+    if opts.direct_visible {
+        let r = to_source.len();
+        let gain = directivity_gain(
+            &opts.directivity,
+            to_source.neg().normalized(),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        // Closer than 10 cm the 1/r law is not followed any further.
+        let mut amp = [gain / r.max(0.1); 7];
+        for (a, db) in amp.iter_mut().zip(&opts.air_db_per_m) {
+            *a *= 10.0_f64.powf(-db * r / 20.0);
+        }
+        arrivals.push((r / SPEED_OF_SOUND, amp, to_source.normalized()));
+    }
+    arrivals.extend(early.iter().map(|e| (e.time, e.amplitude, e.direction)));
+
     let mut early_mono = vec![0.0; n];
     let mut early_l = vec![0.0; n];
     let mut early_r = vec![0.0; n];
-
-    let direct_dist = source.sub(listener).len().max(0.1);
-    let direct_t = direct_dist / c;
-    let direct_amp = 1.0 / direct_dist;
-    let (dl, dr) = pan_gains(source.sub(listener).normalized());
-    add_lp_impulse(&mut early_mono, sr, direct_t, direct_amp, 18000.0);
-    add_lp_impulse(&mut early_l, sr, direct_t, direct_amp * dl, 18000.0);
-    add_lp_impulse(&mut early_r, sr, direct_t, direct_amp * dr, 18000.0);
-
-    let mut early_energy = direct_amp * direct_amp;
-    for e in early {
-        if e.time * sr >= n as f64 {
-            continue;
-        }
-        let mean_amp = e.amplitude.iter().sum::<f64>() / 7.0;
-        let brightness = (e.amplitude[6] / e.amplitude[0].max(1e-9)).clamp(0.0, 1.0);
-        let fc = 1500.0 + 16500.0 * brightness;
-        let (el, er) = pan_gains(e.direction);
-        add_lp_impulse(&mut early_mono, sr, e.time, mean_amp, fc);
-        add_lp_impulse(&mut early_l, sr, e.time, mean_amp * el, fc);
-        add_lp_impulse(&mut early_r, sr, e.time, mean_amp * er, fc);
-        early_energy += mean_amp * mean_amp;
-    }
-
-    // --- Late tail (decorrelated stereo noise, per-band decay) ---
-    let band_rt = band_rt60_from_histogram(&hist.histogram, hist.bin_duration);
-    let fallback_rt = 0.8;
-    let mut late_a = vec![0.0; n];
-    let mut late_b = vec![0.0; n];
     for b in 0..7 {
-        let rt = if band_rt[b].is_finite() && band_rt[b] > 0.01 {
-            band_rt[b]
-        } else {
-            fallback_rt
-        };
-        let mut rng_a = Rng::new(opts.seed ^ (0x9e37_79b9_u64.wrapping_mul(b as u64 + 1)));
-        let mut rng_b = Rng::new(opts.seed ^ (0xbf58_476d_u64.wrapping_mul(b as u64 + 1)));
-        add_band_noise_tail(&mut late_a, OCTAVE_BANDS_HZ[b], rt, sr, &mut rng_a);
-        add_band_noise_tail(&mut late_b, OCTAVE_BANDS_HZ[b], rt, sr, &mut rng_b);
+        let mut trains = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+        for (time, amp, dir) in &arrivals {
+            let at = (time * sr).round() as usize;
+            if at < n {
+                let (gl, gr) = pan_gains(*dir);
+                for (t, g) in trains.iter_mut().zip([1.0, gl, gr]) {
+                    t[at] += amp[b] * g;
+                }
+            }
+        }
+        for (t, out) in trains
+            .iter_mut()
+            .zip([&mut early_mono, &mut early_l, &mut early_r])
+        {
+            octave_band_apply(t, b, sr);
+            out.iter_mut().zip(t.iter()).for_each(|(o, v)| *o += v);
+        }
     }
-    // Calibrate late-tail energy against early energy.
-    let late_raw_energy = late_a.iter().map(|v| v * v).sum::<f64>().max(1e-20);
-    let target_late = early_energy * opts.late_energy_ratio;
-    let late_scale = (target_late / late_raw_energy).sqrt();
-    for v in late_a.iter_mut() {
-        *v *= late_scale;
-    }
-    for v in late_b.iter_mut() {
-        *v *= late_scale;
-    }
+
+    // --- Late tail (decorrelated stereo noise, per-band level and decay) ---
+    let band_rt = band_rt60_from_histogram(&trace.histogram, trace.bin_duration);
+    let volume = room.volume();
+    let late_a = late_tail(trace, &band_rt, volume, sr, n, opts.seed);
+    let late_b = late_tail(trace, &band_rt, volume, sr, n, opts.seed ^ 0xbf58_476d);
 
     // --- Modal (FDTD) low band ---
     let rt_low = {
         let rts: Vec<f64> = band_rt[..2]
             .iter()
             .copied()
-            .filter(|r| r.is_finite() && *r > 0.01)
+            .filter(|r| r.is_finite())
             .collect();
         if rts.is_empty() {
-            fallback_rt
+            f64::INFINITY
         } else {
             rts.iter().sum::<f64>() / rts.len() as f64
         }
@@ -324,27 +359,32 @@ pub fn synthesize_rir(
     );
 
     // --- Crossover combine ---
-    let combine = |early: &mut [f64], late: &[f64], low: &[f64]| -> Vec<f64> {
-        let mut high = vec![0.0; n];
-        for i in 0..n {
-            high[i] = early[i] + late[i];
-        }
-        // Wave-based band first, then the geometric tail's low end.
-        let mut low: Vec<f64> = (0..n).map(|i| low[i] + late[i] * takeover[i]).collect();
+    // The tail and the modal band reach the listener from all sides: each of
+    // two channels gets half their energy, as the equal-power pan does.
+    let combine = |early: &[f64], late: &[f64], diffuse: f64| -> Vec<f64> {
+        let mut high: Vec<f64> = early
+            .iter()
+            .zip(late)
+            .map(|(e, l)| e + l * diffuse)
+            .collect();
+        // Wave-based band first, then the geometric response's low end.
+        let mut low: Vec<f64> = (0..n)
+            .map(|i| modal[i] * diffuse + high[i] * takeover[i])
+            .collect();
         lr4_highpass_apply(&mut high, opts.crossover_freq, sr);
         lr4_lowpass_apply(&mut low, opts.crossover_freq, sr);
-        for i in 0..n {
-            high[i] += low[i];
-        }
-        high
+        high.iter().zip(&low).map(|(h, l)| h + l).collect()
     };
-
-    let mono = combine(&mut early_mono, &late_a, &modal);
-    let stereo_l = combine(&mut early_l, &late_a, &modal);
-    let stereo_r = combine(&mut early_r, &late_b, &modal);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let mono = combine(&early_mono, &late_a, 1.0);
+    let stereo_l = combine(&early_l, &late_a, half);
+    let stereo_r = combine(&early_r, &late_b, half);
 
     // --- Binaural (spherical-head ITD/ILD applied to mono) ---
-    let (dl_s, dr_s, gl, gr) = binaural_params(opts.source_azimuth_deg, sr);
+    let azimuth = opts
+        .source_azimuth_deg
+        .unwrap_or_else(|| (-to_source.y).atan2(to_source.x).to_degrees());
+    let (dl_s, dr_s, gl, gr) = binaural_params(azimuth, sr);
     let mut bin_l = apply_delay(&mono, dl_s);
     let mut bin_r = apply_delay(&mono, dr_s);
     for v in bin_l.iter_mut() {
@@ -360,6 +400,7 @@ pub fn synthesize_rir(
     let mut sr_b = stereo_r;
     let mut bl = bin_l;
     let mut br = bin_r;
+    let mut gain = 1.0;
     if opts.normalize {
         let peak = mono
             .iter()
@@ -367,9 +408,10 @@ pub fn synthesize_rir(
             .chain(sr_b.iter())
             .chain(bl.iter())
             .chain(br.iter())
-            .fold(0.0_f64, |a, &v| a.max(v.abs()))
-            .max(1e-9);
-        let k = 0.98 / peak;
+            .fold(0.0_f64, |a, &v| a.max(v.abs()));
+        // Silence stays silence.
+        let k = if peak > 1e-9 { 0.98 / peak } else { 1.0 };
+        gain = k;
         for buf in [&mut mono, &mut sl, &mut sr_b, &mut bl, &mut br] {
             for v in buf.iter_mut() {
                 *v *= k;
@@ -377,10 +419,10 @@ pub fn synthesize_rir(
         }
     }
 
-    let _ = (room, materials);
     RirBuffers {
         sample_rate: sr,
         length: n,
+        gain,
         mono: mono.iter().map(|&v| v as f32).collect(),
         stereo_l: sl.iter().map(|&v| v as f32).collect(),
         stereo_r: sr_b.iter().map(|&v| v as f32).collect(),
@@ -397,8 +439,11 @@ mod tests {
     fn pan_gains_center_and_sides() {
         let (l, r) = pan_gains(Vec3::new(1.0, 0.0, 0.0));
         assert!((l - r).abs() < 1e-9); // front = center
-        let (l, r) = pan_gains(Vec3::new(0.0, 1.0, 0.0));
+                                       // Facing +x with z up, -y is on the right and +y on the left.
+        let (l, r) = pan_gains(Vec3::new(0.0, -1.0, 0.0));
         assert!(l < 0.01 && r > 0.99); // right
+        let (l, r) = pan_gains(Vec3::new(-1.0, 0.0, 0.0));
+        assert!((l - r).abs() < 1e-9 && l > 0.7); // behind = center, in phase
     }
 
     #[test]

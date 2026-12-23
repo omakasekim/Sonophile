@@ -40,7 +40,7 @@ use metrics::{band_rt60_from_histogram, clarity, decay_times};
 use modes::room_modes;
 use ray_tracer::{RayOptions, RayTraceResult};
 use rir::{synthesize_rir, RirBuffers, RirOptions, SPEED_OF_SOUND};
-use room::{sabine_rt60, RoomGeometry, RoomSpec};
+use room::{air_absorption_db_per_m, footprint_area, sabine_rt60, RoomGeometry, RoomSpec};
 use wav::{write_wav, WavFormat};
 
 // ---------------------------------------------------------------- JSON helpers
@@ -131,18 +131,66 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> T) -> T {
 }
 
 /// Parse a `{ "room": RoomSpec, "materials": [Material] }` object and build the
-/// geometry, storing it in the engine.
+/// geometry. Anything that would need a guess is an error.
 fn build_from_value(v: &Value) -> Result<(RoomGeometry, Vec<Material>), String> {
-    let room_spec: RoomSpec = serde_json::from_value(v.get("room").cloned().unwrap_or(Value::Null))
+    let spec: RoomSpec = serde_json::from_value(v.get("room").cloned().unwrap_or(Value::Null))
         .map_err(|e| format!("invalid room: {e}"))?;
-    if room_spec.floorplan.len() < 3 {
+    if spec.floorplan.len() < 3 {
         return Err("room must have at least 3 floorplan vertices".into());
+    }
+    if footprint_area(&spec.floorplan).abs() < 0.01 {
+        return Err("the room footprint has no area".into());
+    }
+    if spec.height <= 0.0 {
+        return Err("the room height must be positive".into());
     }
     let materials: Vec<Material> =
         serde_json::from_value(v.get("materials").cloned().unwrap_or(Value::Null))
-            .unwrap_or_else(|_| (0..16).map(|_| material::preset("drywall")).collect());
-    let geo = RoomGeometry::build(&room_spec);
-    Ok((geo, materials))
+            .map_err(|e| format!("invalid materials: {e}"))?;
+    let used = [
+        spec.wall_material,
+        spec.floor_material,
+        spec.ceiling_material,
+    ]
+    .into_iter()
+    .chain(spec.apertures.iter().map(|a| a.material))
+    .chain(spec.furniture.iter().map(|f| f.material));
+    for i in used {
+        if i >= materials.len() {
+            return Err(format!(
+                "material {i} is not in the list of {}",
+                materials.len()
+            ));
+        }
+    }
+    let materials = materials.into_iter().map(Material::clamped).collect();
+    Ok((RoomGeometry::build(&spec), materials))
+}
+
+/// Air absorption per band (dB/m) for the request's `temp_c` and `humidity`.
+fn air_from(v: &Value) -> [f64; N_BANDS] {
+    let (t, h) = (jf(v, "temp_c", 20.0), jf(v, "humidity", 50.0));
+    std::array::from_fn(|b| air_absorption_db_per_m(t, h, b))
+}
+
+/// Ray-tracer settings of a request.
+fn ray_options(v: &Value, early_order: u32, max_viz_rays: usize) -> Result<RayOptions, String> {
+    let max_time = jf(v, "max_time", 2.0);
+    if !(max_time > 0.0 && max_time <= 20.0) {
+        return Err(format!("max_time {max_time} s is outside 0..20"));
+    }
+    Ok(RayOptions {
+        ray_count: ju(v, "ray_count", 20000).clamp(64, 1_000_000),
+        max_bounces: ju(v, "max_bounces", 200).clamp(1, 1000),
+        max_time,
+        n_bins: ju(v, "n_bins", 2048).clamp(16, 16384),
+        temp_c: jf(v, "temp_c", 20.0),
+        humidity: jf(v, "humidity", 50.0),
+        seed: ju(v, "seed", 0x5eed_5eed) as u64,
+        max_viz_rays,
+        directivity: js(v, "directivity", "omnidirectional"),
+        early_order,
+    })
 }
 
 // ------------------------------------------------------------------- WASM API
@@ -153,7 +201,8 @@ pub fn version() -> String {
 }
 
 /// Build the room and material library; returns a summary (surface count, area,
-/// volume, Sabine RT60 per band).
+/// volume, Sabine RT60 per band with air absorption at 20 C and 50 % humidity
+/// unless the request has `temp_c` and `humidity`).
 #[wasm_bindgen]
 pub fn build_room(spec_json: &str) -> String {
     let v: Value = match serde_json::from_str(spec_json) {
@@ -164,7 +213,10 @@ pub fn build_room(spec_json: &str) -> String {
         Ok(x) => x,
         Err(e) => return json!({ "error": e }).to_string(),
     };
-    let sabine: Vec<f64> = (0..N_BANDS).map(|b| sabine_rt60(&geo, &mats, b)).collect();
+    let air = air_from(&v);
+    let sabine: Vec<f64> = (0..N_BANDS)
+        .map(|b| sabine_rt60(&geo, &mats, b, air[b]))
+        .collect();
     let summary = json!({
         "surfaces": geo.surfaces.len(),
         "area": geo.total_area(),
@@ -203,6 +255,7 @@ pub fn early_reflections(req_json: &str) -> String {
             max_order,
             SPEED_OF_SOUND,
             &dv,
+            &air_from(&v),
         );
         let list: Vec<Value> = refl
             .iter()
@@ -229,20 +282,15 @@ pub fn early_reflections(req_json: &str) -> String {
     })
 }
 
-/// Run the stochastic ray tracer. Returns `{ histogram, bin_duration, ray_count, ray_paths }`.
+/// Run the stochastic ray tracer. Returns `{ histogram, bin_duration, n_bins,
+/// ray_count, ray_paths }`; `histogram` is the energy left in the room
+/// (`n_bins x 7`) and stops early when `max_bounces` runs out.
 #[wasm_bindgen]
 pub fn trace_rays(req_json: &str) -> String {
     let v: Value = serde_json::from_str(req_json).unwrap_or(Value::Null);
-    let opts = RayOptions {
-        ray_count: ju(&v, "ray_count", 20000).clamp(64, 1_000_000),
-        max_bounces: ju(&v, "max_bounces", 40).clamp(1, 200),
-        max_time: jf(&v, "max_time", 2.0),
-        n_bins: ju(&v, "n_bins", 2048).clamp(16, 16384),
-        temp_c: jf(&v, "temp_c", 20.0),
-        humidity: jf(&v, "humidity", 50.0),
-        seed: ju(&v, "seed", 0x5eed_5eed) as u64,
-        max_viz_rays: ju(&v, "max_viz_rays", 400),
-        directivity: js(&v, "directivity", "omnidirectional"),
+    let opts = match ray_options(&v, 3, ju(&v, "max_viz_rays", 400)) {
+        Ok(o) => o,
+        Err(e) => return json!({ "error": e }).to_string(),
     };
     with_engine(|e| {
         let Some(room) = &e.room else {
@@ -270,60 +318,100 @@ pub fn trace_rays(req_json: &str) -> String {
     })
 }
 
-fn fdtd_config_for_room(geo: &RoomGeometry, c: f64) -> FdtdConfig {
-    let w = (geo.bounds.max.x - geo.bounds.min.x).max(1.0);
-    let h = (geo.bounds.max.y - geo.bounds.min.y).max(1.0);
-    let nx = 64usize;
-    let dx = w / nx as f64;
-    let ny = ((h / dx).round() as usize).clamp(8, 128);
+/// A grid over the room's bounding box with cells of about `max_dx` or
+/// smaller, at least 64 across. `admittance` is left, right, bottom, top.
+fn fdtd_config_for_room(geo: &RoomGeometry, max_dx: f64, admittance: [f64; 4]) -> FdtdConfig {
+    let w = (geo.bounds.max.x - geo.bounds.min.x).max(0.1);
+    let h = (geo.bounds.max.y - geo.bounds.min.y).max(0.1);
+    // Whole cells across the shorter side, so that both sides fit closely.
+    let target = (w / 64.0).min(max_dx).max(w.max(h) / 512.0);
+    let short = w.min(h);
+    let dx = short / (short / target).round().max(4.0);
     FdtdConfig {
-        nx,
-        ny,
+        nx: ((w / dx).round() as usize).max(2),
+        ny: ((h / dx).round() as usize).max(2),
         dx,
-        c,
+        c: SPEED_OF_SOUND,
         cfl: 0.9,
-        admittance: [0.02; 4],
+        admittance,
         origin_x: geo.bounds.min.x,
         origin_y: geo.bounds.min.y,
     }
 }
 
-/// Create the persistent FDTD grid (heatmap). Config JSON optional.
+/// Wall admittance of each side of the grid from the 125/250 Hz absorption of
+/// the walls that face it (area-weighted).
+fn wall_admittances(geo: &RoomGeometry, materials: &[Material]) -> [f64; 4] {
+    let inward = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    inward.map(|(x, y)| {
+        let (mut absorbed, mut area) = (0.0, 0.0);
+        for s in &geo.surfaces {
+            let facing = s.normal.x * x + s.normal.y * y;
+            if facing > 0.7 {
+                if let Some(m) = materials.get(s.material) {
+                    let r = 0.5 * (m.reflected_energy(0) + m.reflected_energy(1));
+                    absorbed += s.area() * (1.0 - r);
+                    area += s.area();
+                }
+            }
+        }
+        fdtd::admittance_from_absorption(if area > 0.0 { absorbed / area } else { 0.0 })
+    })
+}
+
+/// Pressure at the listener after an impulse at the source, on a rigid grid
+/// fine enough (ten cells per wavelength) for `max_freq`: `(samples, dt)`.
+fn record_modes(
+    geo: &RoomGeometry,
+    source: Vec3,
+    listener: Vec3,
+    duration: f64,
+    max_freq: f64,
+) -> (Vec<f64>, f64) {
+    let cfg = fdtd_config_for_room(geo, SPEED_OF_SOUND / (10.0 * max_freq), [0.0; 4]);
+    let mut grid = Fdtd2D::new(&cfg);
+    let steps = ((duration / grid.dt) as usize).clamp(1, 200_000);
+    grid.inject(source.x, source.y, 1.0);
+    let mut rec = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        rec.push(grid.probe(listener.x, listener.y));
+        grid.step();
+    }
+    (rec, grid.dt)
+}
+
+/// Create the persistent FDTD grid (heatmap) over the room's bounding box. The
+/// walls absorb like the room's walls at 125/250 Hz unless the optional config
+/// has `admittance: [left, right, bottom, top]`.
 #[wasm_bindgen]
 pub fn fdtd_new(cfg_json: &str) -> String {
     let v: Value = serde_json::from_str(cfg_json).unwrap_or(Value::Null);
     with_engine(|e| {
-        let c = jf(&v, "c", 343.0);
-        let cfg = if let Some(geo) = &e.room {
-            let mut c = fdtd_config_for_room(geo, c);
-            if let Some(a) = v.get("admittance").and_then(|x| x.as_array()) {
-                for (i, x) in a.iter().take(4).enumerate() {
-                    c.admittance[i] = x.as_f64().unwrap_or(0.02);
-                }
+        let cfg = match &e.room {
+            Some(geo) => {
+                let walls = wall_admittances(geo, &e.materials);
+                fdtd_config_for_room(geo, f64::INFINITY, jarr4(&v, "admittance", walls))
             }
-            c
-        } else {
-            FdtdConfig {
-                nx: ju(&v, "nx", 64),
-                ny: ju(&v, "ny", 48),
-                dx: jf(&v, "dx", 0.1),
-                c,
+            None => FdtdConfig {
+                nx: ju(&v, "nx", 64).clamp(2, 1024),
+                ny: ju(&v, "ny", 48).clamp(2, 1024),
+                dx: jf(&v, "dx", 0.1).clamp(0.001, 10.0),
                 cfl: jf(&v, "cfl", 0.9),
-                admittance: jarr7_4(&v, "admittance", [0.02; 4]),
+                admittance: jarr4(&v, "admittance", [0.02; 4]),
                 ..Default::default()
-            }
+            },
         };
         e.fdtd.grid = Fdtd2D::new(&cfg);
         json!({ "dt": e.fdtd.grid.dt, "nx": e.fdtd.grid.nx, "ny": e.fdtd.grid.ny, "dx": e.fdtd.grid.dx, "origin_x": cfg.origin_x, "origin_y": cfg.origin_y }).to_string()
     })
 }
 
-fn jarr7_4(v: &Value, key: &str, d: [f64; 4]) -> [f64; 4] {
+fn jarr4(v: &Value, key: &str, d: [f64; 4]) -> [f64; 4] {
     match v.get(key).and_then(|x| x.as_array()) {
         Some(a) => {
             let mut out = d;
             for (i, x) in a.iter().take(4).enumerate() {
-                out[i] = x.as_f64().unwrap_or(d[i]);
+                out[i] = x.as_f64().unwrap_or(d[i]).max(0.0);
             }
             out
         }
@@ -370,9 +458,10 @@ pub fn fdtd_step(n: usize) -> Vec<f32> {
                 }
                 Excitation::Sine => (2.0 * std::f64::consts::PI * e.fdtd.freq * t).sin(),
                 Excitation::Sweep => {
-                    // Logarithmic sweep 20 Hz → 20 kHz, looped.
+                    // Logarithmic sweep, looped, from 20 Hz to the highest
+                    // frequency the grid carries (ten cells per wavelength).
                     let f0 = 20.0_f64;
-                    let f1 = 20000.0_f64;
+                    let f1 = (e.fdtd.grid.c / (10.0 * e.fdtd.grid.dx)).max(40.0);
                     let d = e.fdtd.sweep_duration;
                     let phase = 2.0 * std::f64::consts::PI * f0 * d / (f1 / f0).ln()
                         * (((f1 / f0).powf(e.fdtd.sweep_t / d)) - 1.0);
@@ -399,38 +488,21 @@ pub fn fdtd_reset() {
     with_engine(|e| e.fdtd.grid.reset());
 }
 
-/// Record the low-frequency modal response at the listener: creates a temporary
-/// grid, injects an impulse at the source, and records the pressure at the
-/// listener for `duration` seconds. Returns the recorded signal (Float32Array);
-/// its sample rate is `1 / fdtd_dt()`.
+/// Record the low-frequency modal response at the listener for `duration`
+/// seconds after an impulse at the source, on a temporary rigid grid. The
+/// first value returned is the sample interval in seconds, the rest is the
+/// recording. Empty without a room.
 #[wasm_bindgen]
 pub fn fdtd_record(req_json: &str) -> Vec<f32> {
     let v: Value = serde_json::from_str(req_json).unwrap_or(Value::Null);
-    let duration = jf(&v, "duration", 1.2);
-    let src = jvec3(&v, "source");
-    let listener = jvec3(&v, "listener");
+    let duration = jf(&v, "duration", 1.2).clamp(0.0, 10.0);
+    let (src, listener) = (jvec3(&v, "source"), jvec3(&v, "listener"));
     with_engine(|e| {
-        let c = SPEED_OF_SOUND;
-        let cfg = match &e.room {
-            Some(geo) => fdtd_config_for_room(geo, c),
-            None => FdtdConfig {
-                nx: 64,
-                ny: 48,
-                ..Default::default()
-            },
+        let Some(geo) = &e.room else {
+            return Vec::new();
         };
-        let mut grid = Fdtd2D::new(&cfg);
-        let dt = grid.dt;
-        let steps = ((duration / dt) as usize).clamp(1, 200_000);
-        grid.inject(src.x, src.y, 1.0);
-        let mut rec = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            rec.push(grid.probe(listener.x, listener.y));
-            grid.step();
-        }
-        // Store dt for the RIR stage.
-        e.fdtd.grid.dt = dt;
-        rec.iter().map(|&x| x as f32).collect()
+        let (rec, dt) = record_modes(geo, src, listener, duration, 300.0);
+        std::iter::once(dt).chain(rec).map(|x| x as f32).collect()
     })
 }
 
@@ -460,33 +532,28 @@ pub fn synthesize(req_json: &str) -> String {
     let listener = jvec3(&v, "listener");
     let image_order = ju(&v, "image_order", 3).clamp(1, 4) as u32;
 
-    let ray_opts = RayOptions {
-        ray_count: ju(&v, "ray_count", 20000).clamp(64, 1_000_000),
-        max_bounces: ju(&v, "max_bounces", 40).clamp(1, 200),
-        max_time: jf(&v, "max_time", 2.0),
-        n_bins: ju(&v, "n_bins", 2048).clamp(16, 16384),
-        temp_c: jf(&v, "temp_c", 20.0),
-        humidity: jf(&v, "humidity", 50.0),
-        seed: ju(&v, "seed", 0x5eed_5eed) as u64,
-        max_viz_rays: 0,
-        directivity: js(&v, "directivity", "omnidirectional"),
+    let ray_opts = match ray_options(&v, image_order, 0) {
+        Ok(o) => o,
+        Err(e) => return json!({ "error": e }).to_string(),
     };
-    let rir_opts = RirOptions {
-        sample_rate: jf(&v, "sample_rate", 48000.0),
-        decay_length: jf(&v, "decay_length", 3.0).clamp(0.2, 5.0),
-        crossover_freq: jf(&v, "crossover_freq", 300.0).clamp(100.0, 500.0),
-        seed: ju(&v, "rir_seed", 0xc0ffee) as u64,
-        late_energy_ratio: jf(&v, "late_energy_ratio", 2.0),
-        normalize: true,
-        source_azimuth_deg: jf(&v, "source_azimuth_deg", 0.0),
-    };
-    let modal_duration = jf(&v, "modal_duration", 1.2).clamp(0.3, 2.0);
+    let sample_rate = jf(&v, "sample_rate", 48000.0);
+    if !(8_000.0..=192_000.0).contains(&sample_rate) || sample_rate.fract() != 0.0 {
+        return json!({ "error": format!("sample_rate {sample_rate} is not a whole number in 8000..192000") })
+            .to_string();
+    }
+    let crossover_freq = jf(&v, "crossover_freq", 300.0).clamp(100.0, 500.0);
+    let modal_duration = jf(&v, "modal_duration", 1.2).clamp(0.05, 2.0);
 
     with_engine(|e| {
         let Some(room) = &e.room else {
             return json!({ "error": "call build_room first" }).to_string();
         };
         let materials = e.materials.clone();
+        for (name, p) in [("source", source), ("listener", listener)] {
+            if !room.contains(p) {
+                return json!({ "error": format!("the {name} is outside the room") }).to_string();
+            }
+        }
         let dv = js(&v, "directivity", "omnidirectional");
         let refl = image_source::early_reflections(
             room,
@@ -496,34 +563,33 @@ pub fn synthesize(req_json: &str) -> String {
             image_order,
             SPEED_OF_SOUND,
             &dv,
+            &air_from(&v),
         );
         let ray = ray_tracer::trace_rays(room, source, &materials, &ray_opts);
 
-        // FDTD modal recording.
-        let cfg = fdtd_config_for_room(room, SPEED_OF_SOUND);
-        let mut grid = Fdtd2D::new(&cfg);
-        let fdtd_dt = grid.dt;
-        let steps = ((modal_duration / fdtd_dt) as usize).clamp(1, 200_000);
-        grid.inject(source.x, source.y, 1.0);
-        let mut modal = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            modal.push(grid.probe(listener.x, listener.y));
-            grid.step();
-        }
+        let (modal, fdtd_dt) = record_modes(room, source, listener, modal_duration, crossover_freq);
 
+        // Long enough for the slowest band to die away, unless given.
+        let longest = band_rt60_from_histogram(&ray.histogram, ray.bin_duration)
+            .into_iter()
+            .map(|t| t.min(5.0))
+            .fold(0.0, f64::max);
+        let rir_opts = RirOptions {
+            sample_rate,
+            decay_length: jf(&v, "decay_length", 1.2 * longest).clamp(0.5, 5.0),
+            crossover_freq,
+            seed: ju(&v, "rir_seed", 0xc0ffee) as u64,
+            normalize: true,
+            source_azimuth_deg: v.get("source_azimuth_deg").and_then(Value::as_f64),
+            directivity: dv,
+            air_db_per_m: air_from(&v),
+            direct_visible: image_source::line_of_sight(room, source, listener),
+        };
         let rir = synthesize_rir(
-            room, &materials, source, listener, &refl, &ray, &modal, fdtd_dt, &rir_opts,
+            room, source, listener, &refl, &ray, &modal, fdtd_dt, &rir_opts,
         );
-
         let metrics = compute_metrics_json(
-            &rir,
-            &refl,
-            &ray,
-            room,
-            &materials,
-            source,
-            listener,
-            rir_opts.sample_rate,
+            &rir, &refl, &ray, room, &materials, source, listener, &rir_opts,
         );
         e.source = source;
         e.listener = listener;
@@ -543,27 +609,28 @@ fn compute_metrics_json(
     materials: &[Material],
     source: Vec3,
     listener: Vec3,
-    sample_rate: f64,
+    opts: &RirOptions,
 ) -> Value {
+    let sample_rate = opts.sample_rate;
     let mono: Vec<f64> = rir.mono.iter().map(|&v| v as f64).collect();
     let (rt60_t30, rt60_t20, edt) = decay_times(&mono, sample_rate);
     let (c50, c80) = clarity(&mono, sample_rate);
     let direct_t = source.sub(listener).len() / SPEED_OF_SOUND;
-    let itdg = refl
-        .first()
-        .map(|r| (r.time - direct_t).max(0.0))
-        .unwrap_or(0.0);
+    // Undefined without a direct sound or without a reflection.
+    let itdg = match refl.first() {
+        Some(r) if opts.direct_visible => Some((r.time - direct_t).max(0.0)),
+        _ => None,
+    };
 
     let band_rt = band_rt60_from_histogram(&ray.histogram, ray.bin_duration);
     let sabine: Vec<f64> = (0..N_BANDS)
-        .map(|b| sabine_rt60(room, materials, b))
+        .map(|b| sabine_rt60(room, materials, b, opts.air_db_per_m[b]))
         .collect();
 
-    // Magnitude frequency response (downsampled).
-    let (freqs, mags) = fft::magnitude_spectrum_db(&mono, sample_rate);
-    let step = (freqs.len() / 512).max(1);
-    let freq_hz: Vec<f64> = freqs.iter().step_by(step).cloned().collect();
-    let mag_db: Vec<f64> = mags.iter().step_by(step).cloned().collect();
+    // Magnitude frequency response; 0 dB = the source at 1 m, free field.
+    let (freq_hz, mut mag_db) = fft::impulse_response_db(&mono, sample_rate, 512);
+    let gain_db = 20.0 * rir.gain.log10();
+    mag_db.iter_mut().for_each(|v| *v -= gain_db);
 
     // Room modes (bounding-box approximation).
     let lx = room.bounds.max.x - room.bounds.min.x;
@@ -578,7 +645,11 @@ fn compute_metrics_json(
     // SBIR dips from first-order reflections.
     let direct_dist = source.sub(listener).len();
     let mut sbir: Vec<Value> = Vec::new();
-    for r in refl.iter().filter(|r| r.order == 1).take(4) {
+    for r in refl
+        .iter()
+        .filter(|r| r.order == 1 && opts.direct_visible)
+        .take(4)
+    {
         let path_diff = (r.distance - direct_dist).abs();
         if path_diff > 0.05 {
             for n in 1..=4 {
@@ -609,6 +680,8 @@ fn compute_metrics_json(
         "c50": c50,
         "c80": c80,
         "itdg": itdg,
+        "direct_sound_visible": opts.direct_visible,
+        "normalization_gain_db": gain_db,
         "band_rt60": band_rt,
         "sabine_rt60": sabine,
         "band_centers": OCTAVE_BANDS_HZ,

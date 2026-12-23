@@ -39,57 +39,87 @@ fn push_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
 
-/// Write an interleaved multi-channel WAV. `samples.len()` must be a multiple
-/// of `channels`.
+/// Write an interleaved multi-channel WAV.
+///
+/// * An incomplete last frame is dropped.
+/// * Float files carry the extended `fmt ` chunk and the `fact` chunk that the
+///   format asks for when the data is not PCM.
+/// * PCM is clipped to full scale and rounded to the nearest step, no dither.
+/// * NaN becomes 0 and infinities become full scale.
+///
+/// Returns an empty vector if the data does not fit the 4 GiB RIFF limit.
 pub fn write_wav(
     interleaved: &[f32],
     sample_rate: u32,
     channels: u16,
     format: WavFormat,
 ) -> Vec<u8> {
-    let ch = channels.max(1) as usize;
+    let channels = channels.max(1);
+    let ch = channels as usize;
     let frames = interleaved.len() / ch;
+    let samples = &interleaved[..frames * ch];
     let bytes_per_sample = (format.bits() / 8) as usize;
-    let block_align = (ch * bytes_per_sample) as u16;
-    let data_bytes = frames * ch * bytes_per_sample;
+    let block_align = ch * bytes_per_sample;
+    let data_bytes = frames * block_align;
+    let is_float = format == WavFormat::Float32;
+    let fmt_len = if is_float { 18 } else { 16 };
+    let fact_len = if is_float { 12 } else { 0 };
+    let pad = data_bytes % 2;
+    let riff_len = 4 + 8 + fmt_len + fact_len + 8 + data_bytes + pad;
+    let (Ok(riff_len), Ok(block_align)) = (u32::try_from(riff_len), u16::try_from(block_align))
+    else {
+        return Vec::new();
+    };
 
-    let mut out = Vec::with_capacity(44 + data_bytes);
+    let mut out = Vec::with_capacity(riff_len as usize + 8);
     out.extend_from_slice(b"RIFF");
-    push_u32(&mut out, 36 + data_bytes as u32);
+    push_u32(&mut out, riff_len);
     out.extend_from_slice(b"WAVE");
-    // fmt chunk
     out.extend_from_slice(b"fmt ");
-    push_u32(&mut out, 16);
+    push_u32(&mut out, fmt_len as u32);
     push_u16(&mut out, format.format_code());
     push_u16(&mut out, channels);
     push_u32(&mut out, sample_rate);
-    push_u32(&mut out, sample_rate * block_align as u32);
+    push_u32(&mut out, sample_rate.saturating_mul(block_align as u32));
     push_u16(&mut out, block_align);
     push_u16(&mut out, format.bits());
-    // data chunk
+    if is_float {
+        push_u16(&mut out, 0); // no extension bytes
+        out.extend_from_slice(b"fact");
+        push_u32(&mut out, 4);
+        push_u32(&mut out, frames as u32);
+    }
     out.extend_from_slice(b"data");
     push_u32(&mut out, data_bytes as u32);
 
+    let clean = |s: f32| if s.is_nan() { 0.0 } else { s };
     match format {
         WavFormat::Float32 => {
-            for &s in interleaved {
-                out.extend_from_slice(&s.to_le_bytes());
+            for &s in samples {
+                let v = if s.is_infinite() {
+                    s.signum()
+                } else {
+                    clean(s)
+                };
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
         WavFormat::Pcm16 => {
-            for &s in interleaved {
-                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            for &s in samples {
+                let v = (clean(s).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         WavFormat::Pcm24 => {
-            for &s in interleaved {
-                let v = (s.clamp(-1.0, 1.0) * 8388607.0).round() as i32;
-                // 24-bit little-endian, sign-extended from 24-bit value.
-                let bytes = v.to_le_bytes();
-                out.extend_from_slice(&bytes[0..3]);
+            for &s in samples {
+                // f64: an f32 product cannot hold every 24-bit step exactly.
+                let v = (clean(s).clamp(-1.0, 1.0) as f64 * 8_388_607.0).round() as i32;
+                out.extend_from_slice(&v.to_le_bytes()[..3]);
             }
         }
+    }
+    if pad == 1 {
+        out.push(0);
     }
     out
 }
@@ -105,7 +135,8 @@ mod tests {
         assert_eq!(&w[0..4], b"RIFF");
         assert_eq!(&w[8..12], b"WAVE");
         assert_eq!(&w[12..16], b"fmt ");
-        assert_eq!(&w[36..40], b"data");
+        assert_eq!(&w[38..42], b"fact");
+        assert_eq!(&w[50..54], b"data");
         // channels = 2 at offset 22.
         assert_eq!(u16::from_le_bytes([w[22], w[23]]), 2);
     }

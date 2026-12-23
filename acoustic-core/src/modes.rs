@@ -23,9 +23,17 @@ pub struct RoomMode {
 pub fn room_modes(dims: (f64, f64, f64), c: f64, max_freq: f64) -> Vec<RoomMode> {
     let (lx, ly, lz) = dims;
     let mut out = Vec::new();
-    let max_nx = ((max_freq * 2.0 * lx / c).ceil() as u32).min(40);
-    let max_ny = ((max_freq * 2.0 * ly / c).ceil() as u32).min(40);
-    let max_nz = ((max_freq * 2.0 * lz / c).ceil() as u32).min(40);
+    if ![lx, ly, lz, c, max_freq]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+    {
+        return out;
+    }
+    // Highest index per axis that can stay below `max_freq`.
+    let limit = |l: f64| (max_freq * 2.0 * l / c).ceil() as u32;
+    let max_nx = limit(lx);
+    let max_ny = limit(ly);
+    let max_nz = limit(lz);
     for nx in 0..=max_nx {
         for ny in 0..=max_ny {
             for nz in 0..=max_nz {
@@ -38,7 +46,7 @@ pub fn room_modes(dims: (f64, f64, f64), c: f64, max_freq: f64) -> Vec<RoomMode>
                         + (nz as f64 / lz).powi(2))
                     .sqrt();
                 if f > max_freq {
-                    continue;
+                    break; // f only grows with nz
                 }
                 let count = (nx != 0) as u8 + (ny != 0) as u8 + (nz != 0) as u8;
                 let kind = match count {

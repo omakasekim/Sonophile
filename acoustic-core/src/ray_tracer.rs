@@ -20,6 +20,9 @@ pub struct RayOptions {
     pub max_viz_rays: usize,
     /// Source directivity pattern (omnidirectional | cardioid | supercardioid | cone).
     pub directivity: String,
+    /// Reflections up to this order are left out of `late` because the
+    /// image-source solver provides them.
+    pub early_order: u32,
 }
 
 impl Default for RayOptions {
@@ -34,6 +37,7 @@ impl Default for RayOptions {
             seed: 0x5eed_5eed,
             max_viz_rays: 400,
             directivity: "omnidirectional".into(),
+            early_order: 3,
         }
     }
 }
@@ -41,8 +45,14 @@ impl Default for RayOptions {
 /// Result of a stochastic ray trace.
 #[derive(Clone, Debug)]
 pub struct RayTraceResult {
-    /// Mean energy per bin per band (`n_bins × 7`).
+    /// Mean energy per ray still in the room during each bin, per band. An
+    /// omnidirectional source starts at 1. Ends early if more than 0.5 % of
+    /// the rays used up `max_bounces` before `max_time`: later bins would be
+    /// too low.
     pub histogram: Vec<[f64; 7]>,
+    /// The part of `histogram` that has been reflected more than
+    /// `early_order` times.
+    pub late: Vec<[f64; 7]>,
     pub bin_duration: f64,
     pub ray_count: usize,
     /// Ray polylines (origin followed by hit points) for the visualizer.
@@ -61,6 +71,17 @@ fn nearest_hit(ray: &Ray, surfaces: &[Surface]) -> Option<(usize, crate::geom::H
     best
 }
 
+/// `exp(-x)`; three terms of the series are exact to 2e-9 for the short steps
+/// that make up nearly all of the work.
+#[inline]
+fn air_loss(x: f64) -> f64 {
+    if x < 0.01 {
+        1.0 - x * (1.0 - x * (0.5 - x / 6.0))
+    } else {
+        (-x).exp()
+    }
+}
+
 /// Run the stochastic ray tracer.
 pub fn trace_rays(
     room: &RoomGeometry,
@@ -70,11 +91,17 @@ pub fn trace_rays(
 ) -> RayTraceResult {
     let surfaces = &room.surfaces;
     let bin_duration = opts.max_time / opts.n_bins.max(1) as f64;
-    let mut hist = vec![[0.0_f64; 7]; opts.n_bins.max(1)];
+    let n_bins = opts.n_bins.max(1);
+    let mut hist = vec![[0.0_f64; 7]; n_bins];
+    let mut late = vec![[0.0_f64; 7]; n_bins];
+    let mut cut_at: Vec<f64> = Vec::new();
     let mut ray_paths: Vec<Vec<Vec3>> = Vec::new();
-    let air: Vec<f64> = (0..7)
-        .map(|b| air_absorption_db_per_m(opts.temp_c, opts.humidity, b))
-        .collect();
+    // Air absorption over one bin, in nepers of energy.
+    let air_per_bin: [f64; 7] = std::array::from_fn(|b| {
+        air_absorption_db_per_m(opts.temp_c, opts.humidity, b) * 343.0 * bin_duration
+            / (10.0 * std::f64::consts::E.log10())
+    });
+    let default_material = Material::default();
 
     let mut rng = Rng::new(opts.seed);
     let base_dirs = fibonacci_sphere(opts.ray_count);
@@ -91,54 +118,64 @@ pub fn trace_rays(
         // Source directivity weights the initial energy per ray.
         let forward = Vec3::new(1.0, 0.0, 0.0);
         let dg = crate::geom::directivity_gain(&opts.directivity, dir, forward);
-        let mut energy = [dg; 7];
+        let mut energy = [dg * dg; 7]; // the pattern is a pressure gain
+        let mut finished = false;
         let mut time = 0.0;
         let mut origin = source;
         let mut dir = dir;
         let mut path: Vec<Vec3> = vec![source];
 
-        for _bounce in 0..opts.max_bounces {
+        for bounce in 0..opts.max_bounces {
             if energy.iter().sum::<f64>() < 1e-7 || time >= opts.max_time {
+                finished = true;
                 break;
             }
             let ray = Ray { origin, dir };
             let hit = match nearest_hit(&ray, surfaces) {
                 Some(h) => h,
-                None => break,
+                None => {
+                    finished = true;
+                    break;
+                }
             };
             let (_si, h) = hit;
             let d = h.t;
+            let start = time;
             time += d / 343.0; // speed of sound (metres/s)
 
+            // Energy in the room over time: spread this leg over the bins it
+            // passes through, losing energy to the air on the way.
+            let end = time.min(opts.max_time);
+            let mut t = start;
+            let mut bin = (start / bin_duration) as usize;
+            while t < end && bin < n_bins {
+                let next = ((bin + 1) as f64 * bin_duration).min(end);
+                let share = (next - t).max(0.0) / bin_duration;
+                for b in 0..7 {
+                    let x = air_per_bin[b] * share;
+                    let half = air_loss(0.5 * x);
+                    let e = energy[b] * half * share;
+                    energy[b] *= half * half;
+                    hist[bin][b] += e;
+                    if bounce > opts.early_order as usize {
+                        late[bin][b] += e;
+                    }
+                }
+                t = next;
+                bin += 1;
+            }
             if time >= opts.max_time {
+                finished = true;
                 break;
-            }
-
-            // Air absorption along the leg.
-            for b in 0..7 {
-                energy[b] *= 10.0_f64.powf(-air[b] * d / 10.0);
-            }
-
-            // Deposit the ray's remaining energy: the histogram is the decay
-            // of the room's total sound energy. Spreading is already carried
-            // by the ray density; an extra 1/(ct)^2 factor here used to steepen
-            // the decay and roughly halve every band RT60.
-            let bin = ((time / bin_duration) as usize).min(hist.len() - 1);
-            for b in 0..7 {
-                hist[bin][b] += energy[b];
             }
 
             // Path recording (for visualization).
             path.push(h.point);
-            if path.len() > opts.max_bounces + 2 {
-                break;
-            }
 
-            let m = materials.get(h.material).cloned().unwrap_or_default();
+            let m = materials.get(h.material).unwrap_or(&default_material);
             // Surface absorption + transmission leakage.
-            for b in 0..7 {
-                energy[b] *= (1.0 - m.absorption[b]).max(0.0);
-                energy[b] *= (1.0 - m.transmission[b]).max(0.0);
+            for (b, e) in energy.iter_mut().enumerate() {
+                *e *= m.reflected_energy(b);
             }
             // Scattering: blend specular ↔ Lambertian.
             let mean_s = m.mean_scattering();
@@ -151,14 +188,25 @@ pub fn trace_rays(
             dir = new_dir.normalized();
         }
 
+        if !finished {
+            cut_at.push(time);
+        }
         if ray_paths.len() < opts.max_viz_rays {
             ray_paths.push(path);
         }
     }
 
+    // Drop the bins that are missing rays because of the bounce limit.
+    cut_at.sort_by(f64::total_cmp);
+    if let Some(t) = cut_at.get(opts.ray_count / 200) {
+        let valid = ((t / bin_duration) as usize).clamp(1, n_bins);
+        hist.truncate(valid);
+        late.truncate(valid);
+    }
+
     // Normalise by ray count.
     let n = opts.ray_count.max(1) as f64;
-    for bin in hist.iter_mut() {
+    for bin in hist.iter_mut().chain(late.iter_mut()) {
         for v in bin.iter_mut() {
             *v /= n;
         }
@@ -166,6 +214,7 @@ pub fn trace_rays(
 
     RayTraceResult {
         histogram: hist,
+        late,
         bin_duration,
         ray_count: opts.ray_count,
         ray_paths,
@@ -184,7 +233,7 @@ mod tests {
         let mats = vec![crate::material::preset("drywall"); 16];
         let opts = RayOptions {
             ray_count: 2000,
-            max_bounces: 20,
+            max_bounces: 400,
             max_time: 1.0,
             n_bins: 100,
             ..Default::default()

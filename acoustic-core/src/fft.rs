@@ -106,6 +106,32 @@ pub fn magnitude_spectrum_db(signal: &[f64], sample_rate: f64) -> (Vec<f64>, Vec
     (freqs, mags)
 }
 
+/// Magnitude response of an impulse response in dB (0 dB = unit gain), at
+/// `points` logarithmically spaced frequencies from 20 Hz to 20 kHz (or just
+/// below Nyquist). Each value is the mean power over 1/12 octave, or the
+/// nearest FFT bin where that is narrower. No window: an impulse response
+/// starts at its loudest point, which a window would remove.
+pub fn impulse_response_db(h: &[f64], sample_rate: f64, points: usize) -> (Vec<f64>, Vec<f64>) {
+    let n = h.len().next_power_of_two().max(2);
+    let mut buf: Vec<Cplx> = h.iter().map(|&re| Cplx { re, im: 0.0 }).collect();
+    buf.resize(n, Cplx { re: 0.0, im: 0.0 });
+    fft(&mut buf);
+    let bin_hz = sample_rate / n as f64;
+    let top = (0.49 * sample_rate).min(20_000.0);
+    let half = 2.0_f64.powf(1.0 / 24.0);
+    (0..points)
+        .map(|i| {
+            let f = 20.0 * (top / 20.0).powf(i as f64 / (points.max(2) - 1) as f64);
+            let near = ((f / bin_hz).round() as usize).min(n / 2);
+            let lo = ((f / half / bin_hz).ceil() as usize).min(near);
+            let hi = ((f * half / bin_hz).floor() as usize).clamp(near, n / 2);
+            let p =
+                buf[lo..=hi].iter().map(|c| c.mag().powi(2)).sum::<f64>() / (hi - lo + 1) as f64;
+            (f, 10.0 * p.max(1e-24).log10())
+        })
+        .unzip()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

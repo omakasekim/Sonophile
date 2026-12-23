@@ -29,6 +29,7 @@ pub struct Fdtd2D {
     pub c: f64,
     p: Vec<f64>,
     p_prev: Vec<f64>,
+    next: Vec<f64>,
     g: [f64; 4], // left, right, bottom, top admittances
     /// Source pressure added during the next step(s).
     source: Vec<f64>,
@@ -69,7 +70,9 @@ impl Default for FdtdConfig {
 
 impl Fdtd2D {
     pub fn new(cfg: &FdtdConfig) -> Self {
-        let dt = cfg.cfl * cfg.dx / (cfg.c * 2.0_f64.sqrt());
+        // Above cfl = 1 the explicit scheme is unstable.
+        let cfl = if cfg.cfl > 0.0 { cfg.cfl.min(1.0) } else { 0.9 };
+        let dt = cfl * cfg.dx / (cfg.c * 2.0_f64.sqrt());
         Fdtd2D {
             nx: cfg.nx.max(2),
             ny: cfg.ny.max(2),
@@ -78,6 +81,7 @@ impl Fdtd2D {
             c: cfg.c,
             p: vec![0.0; cfg.nx.max(2) * cfg.ny.max(2)],
             p_prev: vec![0.0; cfg.nx.max(2) * cfg.ny.max(2)],
+            next: vec![0.0; cfg.nx.max(2) * cfg.ny.max(2)],
             g: cfg.admittance,
             source: vec![0.0; cfg.nx.max(2) * cfg.ny.max(2)],
             step_count: 0,
@@ -91,67 +95,63 @@ impl Fdtd2D {
         j * self.nx + i
     }
 
-    /// Inject a pressure sample at the cell nearest `(x, y)` (metres, world
-    /// space). Multiple calls accumulate until the next `step`.
+    /// Index of the cell that contains `(x, y)` (metres, world space); cell
+    /// `i` spans `i dx .. (i + 1) dx` from the origin.
+    fn cell(&self, x: f64, y: f64) -> usize {
+        let at = |v: f64, n: usize| ((v / self.dx).floor().max(0.0) as usize).min(n - 1);
+        self.idx(
+            at(x - self.origin_x, self.nx),
+            at(y - self.origin_y, self.ny),
+        )
+    }
+
+    /// Inject a pressure sample into the cell at `(x, y)`. Multiple calls
+    /// accumulate until the next `step`.
     pub fn inject(&mut self, x: f64, y: f64, value: f64) {
-        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1)
-            as usize;
-        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1)
-            as usize;
-        let idx = self.idx(i, j);
+        let idx = self.cell(x, y);
         self.source[idx] += value;
     }
 
-    /// Read the pressure at the cell nearest `(x, y)`.
+    /// Read the pressure in the cell at `(x, y)`.
     pub fn probe(&self, x: f64, y: f64) -> f64 {
-        let i = (((x - self.origin_x) / self.dx).round() as isize).clamp(0, self.nx as isize - 1)
-            as usize;
-        let j = (((y - self.origin_y) / self.dx).round() as isize).clamp(0, self.ny as isize - 1)
-            as usize;
-        self.p[self.idx(i, j)]
+        self.p[self.cell(x, y)]
     }
 
     /// Advance the grid by one time step.
+    ///
+    /// A wall with admittance `G` adds the loss `-(G / c) dp/dt` to the
+    /// pressure gradient at its face. The time derivative is centred, which
+    /// keeps the scheme stable for every `G >= 0` and reflects a normally
+    /// incident wave with `R = (1 - G) / (1 + G)`.
     pub fn step(&mut self) {
-        let c2 = (self.c * self.dt / self.dx) * (self.c * self.dt / self.dx);
-        let coef = self.dx / (self.c * self.dt);
-        let mut next = vec![0.0; self.nx * self.ny];
-
-        for j in 0..self.ny {
-            for i in 0..self.nx {
-                let cur = self.p[self.idx(i, j)];
-                let prev = self.p_prev[self.idx(i, j)];
-
-                // Ghost neighbours (impedance boundary conditions).
-                let l = if i == 0 {
-                    cur - self.g[0] * coef * (cur - prev)
-                } else {
-                    self.p[self.idx(i - 1, j)]
+        let lambda = self.c * self.dt / self.dx;
+        let c2 = lambda * lambda;
+        let (nx, ny) = (self.nx, self.ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                let n = j * nx + i;
+                let cur = self.p[n];
+                let mut g = 0.0;
+                let mut side = |wall: bool, k: usize, at: usize| {
+                    if wall {
+                        g += self.g[k];
+                        cur
+                    } else {
+                        self.p[at]
+                    }
                 };
-                let r = if i == self.nx - 1 {
-                    cur + self.g[1] * coef * (cur - prev)
-                } else {
-                    self.p[self.idx(i + 1, j)]
-                };
-                let b = if j == 0 {
-                    cur - self.g[2] * coef * (cur - prev)
-                } else {
-                    self.p[self.idx(i, j - 1)]
-                };
-                let t = if j == self.ny - 1 {
-                    cur + self.g[3] * coef * (cur - prev)
-                } else {
-                    self.p[self.idx(i, j + 1)]
-                };
-
-                let lap = l + r + b + t - 4.0 * cur;
-                let src = self.source[self.idx(i, j)];
-                next[self.idx(i, j)] = 2.0 * cur - prev + c2 * lap + src;
+                let lap = side(i == 0, 0, n.wrapping_sub(1))
+                    + side(i == nx - 1, 1, n + 1)
+                    + side(j == 0, 2, n.wrapping_sub(nx))
+                    + side(j == ny - 1, 3, n + nx)
+                    - 4.0 * cur;
+                let k = 0.5 * lambda * g;
+                self.next[n] = (2.0 * cur - (1.0 - k) * self.p_prev[n] + c2 * lap + self.source[n])
+                    / (1.0 + k);
             }
         }
-
-        self.p_prev.clone_from(&self.p);
-        self.p.clone_from(&next);
+        std::mem::swap(&mut self.p_prev, &mut self.p);
+        std::mem::swap(&mut self.p, &mut self.next);
         self.source.fill(0.0);
         self.step_count += 1;
     }
@@ -192,6 +192,7 @@ pub struct Fdtd3D {
     pub c: f64,
     p: Vec<f64>,
     p_prev: Vec<f64>,
+    next: Vec<f64>,
     g: [f64; 6], // -x, +x, -y, +y, -z, +z
     source: Vec<f64>,
 }
@@ -208,6 +209,7 @@ impl Fdtd3D {
             c,
             p: vec![0.0; nx.max(2) * ny.max(2) * nz.max(2)],
             p_prev: vec![0.0; nx.max(2) * ny.max(2) * nz.max(2)],
+            next: vec![0.0; nx.max(2) * ny.max(2) * nz.max(2)],
             g: admittance,
             source: vec![0.0; nx.max(2) * ny.max(2) * nz.max(2)],
         }
@@ -223,54 +225,48 @@ impl Fdtd3D {
         self.source[n] += value;
     }
 
+    /// Advance by one time step; walls as in [`Fdtd2D::step`].
     pub fn step(&mut self) {
-        let c2 = (self.c * self.dt / self.dx) * (self.c * self.dt / self.dx);
-        let coef = self.dx / (self.c * self.dt);
-        let mut next = vec![0.0; self.nx * self.ny * self.nz];
-        for k in 0..self.nz {
-            for j in 0..self.ny {
-                for i in 0..self.nx {
-                    let cur = self.p[self.idx(i, j, k)];
-                    let prev = self.p_prev[self.idx(i, j, k)];
-                    let xm = if i == 0 {
-                        cur - self.g[0] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i - 1, j, k)]
+        let lambda = self.c * self.dt / self.dx;
+        let c2 = lambda * lambda;
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let layer = nx * ny;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let n = self.idx(i, j, k);
+                    let cur = self.p[n];
+                    let mut g = 0.0;
+                    let mut side = |wall: bool, w: usize, at: usize| {
+                        if wall {
+                            g += self.g[w];
+                            cur
+                        } else {
+                            self.p[at]
+                        }
                     };
-                    let xp = if i == self.nx - 1 {
-                        cur + self.g[1] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i + 1, j, k)]
-                    };
-                    let ym = if j == 0 {
-                        cur - self.g[2] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i, j - 1, k)]
-                    };
-                    let yp = if j == self.ny - 1 {
-                        cur + self.g[3] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i, j + 1, k)]
-                    };
-                    let zm = if k == 0 {
-                        cur - self.g[4] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i, j, k - 1)]
-                    };
-                    let zp = if k == self.nz - 1 {
-                        cur + self.g[5] * coef * (cur - prev)
-                    } else {
-                        self.p[self.idx(i, j, k + 1)]
-                    };
-                    let lap = xm + xp + ym + yp + zm + zp - 6.0 * cur;
-                    next[self.idx(i, j, k)] =
-                        2.0 * cur - prev + c2 * lap + self.source[self.idx(i, j, k)];
+                    let lap = side(i == 0, 0, n.wrapping_sub(1))
+                        + side(i == nx - 1, 1, n + 1)
+                        + side(j == 0, 2, n.wrapping_sub(nx))
+                        + side(j == ny - 1, 3, n + nx)
+                        + side(k == 0, 4, n.wrapping_sub(layer))
+                        + side(k == nz - 1, 5, n + layer)
+                        - 6.0 * cur;
+                    let q = 0.5 * lambda * g;
+                    self.next[n] =
+                        (2.0 * cur - (1.0 - q) * self.p_prev[n] + c2 * lap + self.source[n])
+                            / (1.0 + q);
                 }
             }
         }
-        self.p_prev.clone_from(&self.p);
-        self.p.clone_from(&next);
+        std::mem::swap(&mut self.p_prev, &mut self.p);
+        std::mem::swap(&mut self.p, &mut self.next);
         self.source.fill(0.0);
+    }
+
+    /// Current pressure field (`x` fastest, then `y`, then `z`).
+    pub fn grid(&self) -> &[f64] {
+        &self.p
     }
 }
 
@@ -323,5 +319,15 @@ mod tests {
         for _ in 0..20 {
             f.step();
         }
+        assert!(f.grid().iter().any(|v| *v != 0.0));
+        // Absorbing walls drain the box; every one of the six sides counts.
+        let mut f = Fdtd3D::new(8, 8, 8, 0.1, 343.0, [0.5; 6]);
+        f.inject(4, 4, 4, 1.0);
+        f.inject(3, 3, 3, -1.0);
+        for _ in 0..2000 {
+            f.step();
+        }
+        let m = f.grid().iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(m < 1e-6, "energy left: {m}");
     }
 }

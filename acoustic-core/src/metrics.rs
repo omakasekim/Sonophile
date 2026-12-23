@@ -111,54 +111,114 @@ pub fn clarity(h: &[f64], sample_rate: f64) -> (f64, f64) {
         let t0 = t0.min(t1);
         h[t0..t1].iter().map(|v| v * v).sum()
     };
+    let tail = truncated_tail(h, sample_rate);
     let index = |window_s: f64| -> f64 {
-        let split = (window_s * sample_rate) as usize;
-        10.0 * (energy(0, split) / energy(split, h.len()).max(1e-20)).log10()
+        let split = (window_s * sample_rate).round() as usize;
+        let early = energy(0, split);
+        let late = energy(split, h.len()) + tail;
+        if early <= 0.0 {
+            f64::NEG_INFINITY
+        } else if late <= 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (early / late).log10()
+        }
     };
     (index(0.050), index(0.080))
+}
+
+/// Energy that a decaying record would still have received after it ends,
+/// from an exponential fit to its last third (ISO 3382-1, 5.3.3: without this
+/// correction a cut-off response always looks like a short reverberation).
+/// `level[i]` is the energy in block `i`. Returns 0 when nothing is decaying.
+fn tail_after(level: &[f64]) -> f64 {
+    let peak = level.iter().fold(0.0_f64, |m, &v| m.max(v));
+    let from = level.len() - level.len() / 3;
+    let (xs, ys): (Vec<f64>, Vec<f64>) = level
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, &e)| e > peak * 1e-12)
+        .map(|(i, &e)| (i as f64, e.ln()))
+        .unzip();
+    if xs.len() < 4 {
+        return 0.0;
+    }
+    let (slope, at0) = linear_regression(&xs, &ys);
+    if slope >= -1e-9 {
+        return 0.0;
+    }
+    // Sum of exp(at0 + slope i) for i = len, len + 1, ...
+    (at0 + slope * level.len() as f64).exp() / (1.0 - slope.exp())
+}
+
+/// [`tail_after`] for the squared samples of an impulse response.
+fn truncated_tail(h: &[f64], sample_rate: f64) -> f64 {
+    let block = ((0.01 * sample_rate) as usize).max(1);
+    let level: Vec<f64> = h
+        .chunks_exact(block)
+        .map(|c| c.iter().map(|v| v * v).sum())
+        .collect();
+    tail_after(&level)
 }
 
 /// `(rt60_t30, rt60_t20, edt)` of an impulse response, with the Schroeder
 /// curve integrated from the direct-sound arrival so that the propagation
 /// pre-delay (a flat 0 dB stretch of the curve) does not inflate the EDT fit.
+/// A value is infinite when the response ends before its decay range does.
 pub fn decay_times(h: &[f64], sample_rate: f64) -> (f64, f64, f64) {
-    let edc = schroeder_edc_db(&h[direct_sound_onset(h)..]);
+    let h = &h[direct_sound_onset(h)..];
+    let energy: Vec<f64> = h.iter().map(|v| v * v).collect();
+    let edc = energy_decay_db(&energy, truncated_tail(h, sample_rate));
     rt60_t20_t30_edt(&edc, sample_rate)
 }
 
-/// Per-band RT60 from a ray-tracing energy histogram (Schroeder integration +
-/// linear regression over `-5 … -35 dB`).
+/// Backward-integrated decay curve in dB of `energy`, plus the energy `tail`
+/// that arrives after its end.
+fn energy_decay_db(energy: &[f64], tail: f64) -> Vec<f64> {
+    let mut acc = tail;
+    let mut edc: Vec<f64> = energy
+        .iter()
+        .rev()
+        .map(|e| {
+            acc += e;
+            acc
+        })
+        .collect();
+    edc.reverse();
+    let peak = edc.first().copied().unwrap_or(1.0).max(1e-20);
+    edc.iter()
+        .map(|&e| 10.0 * (e / peak).max(1e-12).log10())
+        .collect()
+}
+
+/// Per-band RT60 from the energy decay of a ray trace. The fit covers
+/// -5 .. -35 dB; if the rays were followed for less than that, it covers what
+/// there is below -5 dB, and below 10 dB of range the whole curve. Infinite
+/// when the energy does not decay or there is none.
 pub fn band_rt60_from_histogram(hist: &[[f64; 7]], bin_duration: f64) -> [f64; 7] {
-    let n = hist.len();
     let mut out = [f64::INFINITY; 7];
-    if n == 0 {
-        return out;
-    }
-    for b in 0..7 {
-        // Energy per band over time.
+    for (b, rt) in out.iter_mut().enumerate() {
         let energy: Vec<f64> = hist.iter().map(|bin| bin[b]).collect();
-        // Schroeder integrate.
-        let mut edc = vec![0.0_f64; n];
-        let mut acc = 0.0;
-        for i in (0..n).rev() {
-            acc += energy[i];
-            edc[i] = acc;
+        if energy.iter().sum::<f64>() <= 0.0 {
+            continue;
         }
-        let peak = edc[0].max(1e-20);
-        let edc_db: Vec<f64> = edc
-            .iter()
-            .map(|&e| 10.0 * (e / peak).max(1e-12).log10())
-            .collect();
-        let first_below = |db: f64| edc_db.iter().position(|&v| v <= db);
-        if let (Some(start), Some(end)) = (first_below(-5.0), first_below(-35.0)) {
-            if end > start {
-                let xs: Vec<f64> = (start..=end).map(|i| i as f64 * bin_duration).collect();
-                let ys: Vec<f64> = (start..=end).map(|i| edc_db[i]).collect();
-                let (slope, _) = linear_regression(&xs, &ys);
-                if slope < 0.0 {
-                    out[b] = -60.0 / slope;
-                }
-            }
+        let edc = energy_decay_db(&energy, tail_after(&energy));
+        let first_below = |db: f64| edc.iter().position(|&v| v <= db);
+        let last = edc.len() - 1;
+        let (start, end) = match (first_below(-5.0), first_below(-35.0)) {
+            (Some(s), Some(e)) => (s, e),
+            (Some(s), None) if edc[last] < -15.0 => (s, last),
+            _ => (0, last),
+        };
+        if end <= start {
+            continue;
+        }
+        let xs: Vec<f64> = (start..=end).map(|i| i as f64 * bin_duration).collect();
+        let (slope, _) = linear_regression(&xs, &edc[start..=end]);
+        // Slower than 60 dB in 1000 s is no decay at all.
+        if slope < -0.06 {
+            *rt = -60.0 / slope;
         }
     }
     out
