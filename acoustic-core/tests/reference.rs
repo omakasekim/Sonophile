@@ -515,3 +515,121 @@ fn wav_never_contains_a_nan() {
         assert!(f32::from_le_bytes(s.try_into().unwrap()).is_finite());
     }
 }
+
+// --------------------------------------------------------------- causality
+
+#[test]
+fn nothing_arrives_before_the_direct_sound_in_any_band() {
+    // (width, depth, height), source, listener; one corner of the room is 0,0.
+    let rooms: [([f64; 3], [f64; 3], [f64; 3]); 6] = [
+        ([7.0, 5.0, 3.0], [2.1, 1.7, 1.2], [5.3, 3.9, 1.6]),
+        ([5.0, 4.0, 2.7], [0.4, 0.4, 0.4], [4.6, 3.5, 1.7]),
+        ([3.0, 12.0, 2.5], [1.5, 1.0, 1.2], [1.4, 11.0, 1.2]),
+        ([20.0, 30.0, 10.0], [4.0, 3.0, 1.5], [15.0, 24.0, 1.2]),
+        ([5.0, 4.0, 2.7], [2.0, 2.0, 1.2], [2.6, 2.0, 1.2]),
+        ([6.0, 6.0, 3.0], [1.0, 1.0, 1.2], [5.0, 5.0, 1.2]),
+    ];
+    let mut bad = Vec::new();
+    for (size, s, l) in rooms {
+        for alpha in [0.05, 0.2, 0.4, 0.9] {
+            for modal in [0.0, 0.35] {
+                let mut req = shoebox(material(alpha, 0.3, 0.0));
+                let [w, d, h] = size;
+                req["room"]["floorplan"] =
+                    json!([{"x":0,"y":0},{"x":w,"y":0},{"x":w,"y":d},{"x":0,"y":d}]);
+                req["room"]["height"] = json!(h);
+                req["source"] = json!({"x": s[0], "y": s[1], "z": s[2]});
+                req["listener"] = json!({"x": l[0], "y": l[1], "z": l[2]});
+                req["ray_count"] = json!(500);
+                req["decay_length"] = json!(0.5);
+                req["modal_duration"] = json!(modal);
+                run(&req);
+                let r = (0..3).map(|i| (s[i] - l[i]).powi(2)).sum::<f64>().sqrt();
+                let at = (48_000.0 * r / C).round() as usize;
+                let h = acoustic_core::rir_mono();
+                // The direct sound itself: the first 10 ms (its
+                // energy below the crossover takes that long).
+                let direct = energy(&h[at..at + 480]);
+                let db = 10.0 * (energy(&h[..at]) / direct).max(1e-30).log10();
+                let first = h.iter().position(|v| *v != 0.0);
+                if db > -60.0 {
+                    bad.push(format!(
+                        "{size:?} alpha {alpha} modal {modal}: {db:.1} dB, first {first:?} of {at}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// Magnitude of the response at one frequency.
+fn at_freq(h: &[f32], f: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * f / 48_000.0;
+    let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+        (
+            re + *v as f64 * (w * i as f64).cos(),
+            im + *v as f64 * (w * i as f64).sin(),
+        )
+    });
+    re.hypot(im)
+}
+
+#[test]
+fn modal_duration_switches_the_wave_band_and_its_modes() {
+    // Source and listener in opposite corners excite every horizontal mode of
+    // the 5 x 4 m room: 34.3, 42.9 and 54.9 Hz are the first three.
+    let mut req = shoebox(material(0.05, 0.3, 0.0));
+    req["source"] = json!({"x": -2.4, "y": -1.9, "z": 1.2});
+    req["listener"] = json!({"x": 2.4, "y": 1.9, "z": 1.2});
+    let mut response = |d: f64| {
+        req["modal_duration"] = json!(d);
+        run(&req);
+        acoustic_core::rir_mono()
+    };
+    let (off, short, long) = (response(0.0), response(0.05), response(1.5));
+    assert!(off != short && short != long);
+    for want in [C / 10.0, C / 8.0, (C / 10.0).hypot(C / 8.0)] {
+        let peak = (-30..=30)
+            .map(|k| want + 0.1 * k as f64)
+            .max_by(|a, b| at_freq(&long, *a).total_cmp(&at_freq(&long, *b)))
+            .unwrap();
+        assert!(
+            (peak - want).abs() < 0.02 * want,
+            "mode at {peak} Hz, want {want}"
+        );
+    }
+    // The band replaces the geometric one at the same level (30-250 Hz).
+    let level = |h: &[f32]| (30..250).map(|f| at_freq(h, f as f64).powi(2)).sum::<f64>();
+    let db = 10.0 * (level(&long) / level(&off)).log10();
+    assert!(db.abs() < 3.0, "level changes by {db} dB");
+    for bad in [-0.1, 2.5] {
+        req["modal_duration"] = json!(bad);
+        assert!(synthesize(&req.to_string()).contains("error"));
+    }
+}
+
+#[test]
+fn unknown_export_names_are_errors() {
+    assert!(
+        acoustic_core::rir_wav("pcm16", "mono").is_err(),
+        "nothing to export yet"
+    );
+    run(&shoebox(material(0.5, 0.3, 0.0)));
+    for (format, channels) in [
+        ("16", "mono"),
+        ("", "mono"),
+        ("PCM16", "stereo"),
+        ("pcm16", "surround"),
+    ] {
+        assert!(
+            acoustic_core::rir_wav(format, channels).is_err(),
+            "{format}/{channels}"
+        );
+    }
+    for format in ["float32", "pcm24", "pcm16"] {
+        for channels in ["mono", "stereo", "binaural"] {
+            assert!(acoustic_core::rir_wav(format, channels).unwrap().len() > 1000);
+        }
+    }
+}

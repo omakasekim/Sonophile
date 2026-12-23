@@ -86,8 +86,8 @@ export function fdtd_new(cfg_json) {
 }
 
 /**
- * Record the low-frequency modal response at the listener for `duration`
- * seconds after an impulse at the source, on a temporary rigid grid. The
+ * Record the low-frequency modal response at the listener from an
+ * impulse at the source until `duration` seconds after its arrival, on a temporary rigid grid. The
  * first value returned is the sample interval in seconds, the rest is the
  * recording. Empty without a room.
  * @param {string} req_json
@@ -187,8 +187,9 @@ export function rir_stereo_r() {
 }
 
 /**
- * Export the active RIR as a WAV. `format` ∈ {float32, pcm24, pcm16},
- * `channels` ∈ {mono, stereo, binaural}.
+ * Export the active RIR as a WAV. `format` is `float32`, `pcm24` or `pcm16`;
+ * `channels` is `mono`, `stereo` or `binaural`. Any other name is an error, as
+ * is exporting before `synthesize`.
  * @param {string} format
  * @param {string} channels
  * @returns {Uint8Array}
@@ -206,6 +207,9 @@ export function rir_wav(format, channels) {
         throw e;
     }
     const ret = wasm.rir_wav(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
     var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v3;
@@ -233,7 +237,8 @@ export function room_modes_json(req_json) {
 
 /**
  * Full simulation: build room (or reuse), compute early + ray + FDTD modal,
- * synthesize the RIR and metrics. Returns a JSON summary; buffers are fetched
+ * synthesize the RIR and metrics. `modal_duration` (0..2 s) is how long after
+ * the direct sound the wave-based low band lasts; 0 leaves it out. Returns a JSON summary; buffers are fetched
  * via the `rir_*` accessors.
  * @param {string} req_json
  * @returns {string}
@@ -293,6 +298,11 @@ export function version() {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbindgen_generic_0000000000000001: function(arg0, arg1) {
+            // Cast intrinsic for `Ref(String) -> Externref`.
+            const ret = getStringFromWasm0(arg0, arg1);
+            return ret;
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             table.set(0, undefined);
@@ -374,6 +384,12 @@ function passStringToWasm0(arg, malloc, realloc) {
 
     WASM_VECTOR_LEN = offset;
     return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
 }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true });

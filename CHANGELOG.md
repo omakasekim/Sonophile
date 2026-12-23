@@ -12,8 +12,9 @@ Fixed
 - The response had noise before the direct sound, and its late level was a fixed
   2:1 ratio to the early sound with a made-up 0.8 s decay when none was
   measured. C50, C80 and the reverb level hardly depended on the room. The tail
-  now follows the energy left in the ray-traced room and starts after the
-  image-source reflections.
+  now follows the energy left in the ray-traced room beyond the image-source
+  orders, and nothing arrives before `distance / c`, in the wave-based band
+  either.
 - Reflections were filtered by a low-pass that raised their bass by up to 15 dB.
   Each octave band now has its own amplitude.
 - About a third of the third-order reflections could be missing, because a blocked
@@ -40,6 +41,10 @@ Fixed
 - WAV: 24-bit mono files with an odd length lacked the pad byte, float files
   lacked the `fact` chunk, incomplete frames were written past the declared
   size, and NaN reached the file.
+- `modal_duration` was silently raised to 0.3 s. It now counts from the direct
+  sound, 0 leaves the wave-based band out, and values outside 0..2 s are errors.
+- `rir_wav` wrote 32-bit float or mono for a format or channel name it did not
+  know. It now returns an error.
 - A failed simulation showed the previous result as if it were new. Invalid
   materials were silently replaced by drywall. Exporting before a simulation
   saved an empty file.
@@ -57,7 +62,7 @@ Added
 - The wave field's walls absorb like the room's walls.
 - The worklet allocates nothing while it runs, loads a new response in small
   steps, and smooths parameter changes.
-- 20 reference tests for the core and 11 Node tests for the worklet, the
+- 23 reference tests for the core and 11 Node tests for the worklet, the
   resampler and the WASM file.
 
 Changed

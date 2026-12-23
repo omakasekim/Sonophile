@@ -15,3 +15,7 @@ serde_json = "1"
 [profile.release]
 opt-level = 3
 lto = true
+
+# The tests simulate whole rooms; unoptimised they take minutes.
+[profile.test]
+opt-level = 2

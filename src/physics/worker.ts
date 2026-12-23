@@ -101,7 +101,6 @@ self.onmessage = async (event: MessageEvent) => {
       }
       case 'export_wav': {
         const bytes = rir_wav(msg.format as string, msg.channels as string);
-        if (bytes.length === 0) throw new Error('there is no impulse response to export yet');
         (self as unknown as Worker).postMessage({ id: msg.id, bytes }, [bytes.buffer]);
         break;
       }

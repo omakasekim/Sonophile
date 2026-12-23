@@ -5,7 +5,7 @@
 //! JSON strings and `Float32Array`s with the browser. All heavy work stays in
 //! the engine (called from a Web Worker), never on the audio/UI thread.
 
-// `Vec3::add`/`sub`/`neg`, `RoomSpec::default` and `WavFormat::from_str` are
+// `Vec3::add`/`sub`/`neg` and `RoomSpec::default` are
 // the established inherent API, and the image-source builder takes its full
 // parameter set explicitly; renaming or bundling them would be API churn.
 #![allow(
@@ -359,8 +359,9 @@ fn wall_admittances(geo: &RoomGeometry, materials: &[Material]) -> [f64; 4] {
     })
 }
 
-/// Pressure at the listener after an impulse at the source, on a rigid grid
-/// fine enough (ten cells per wavelength) for `max_freq`: `(samples, dt)`.
+/// Pressure at the listener from an impulse at the source until `duration`
+/// seconds after its arrival, on a rigid grid fine enough (ten cells per
+/// wavelength) for `max_freq`: `(samples, dt)`.
 fn record_modes(
     geo: &RoomGeometry,
     source: Vec3,
@@ -370,7 +371,8 @@ fn record_modes(
 ) -> (Vec<f64>, f64) {
     let cfg = fdtd_config_for_room(geo, SPEED_OF_SOUND / (10.0 * max_freq), [0.0; 4]);
     let mut grid = Fdtd2D::new(&cfg);
-    let steps = ((duration / grid.dt) as usize).clamp(1, 200_000);
+    let travel = (source.x - listener.x).hypot(source.y - listener.y) / SPEED_OF_SOUND;
+    let steps = (((travel + duration) / grid.dt) as usize).clamp(1, 200_000);
     grid.inject(source.x, source.y, 1.0);
     let mut rec = Vec::with_capacity(steps);
     for _ in 0..steps {
@@ -488,8 +490,8 @@ pub fn fdtd_reset() {
     with_engine(|e| e.fdtd.grid.reset());
 }
 
-/// Record the low-frequency modal response at the listener for `duration`
-/// seconds after an impulse at the source, on a temporary rigid grid. The
+/// Record the low-frequency modal response at the listener from an
+/// impulse at the source until `duration` seconds after its arrival, on a temporary rigid grid. The
 /// first value returned is the sample interval in seconds, the rest is the
 /// recording. Empty without a room.
 #[wasm_bindgen]
@@ -507,7 +509,8 @@ pub fn fdtd_record(req_json: &str) -> Vec<f32> {
 }
 
 /// Full simulation: build room (or reuse), compute early + ray + FDTD modal,
-/// synthesize the RIR and metrics. Returns a JSON summary; buffers are fetched
+/// synthesize the RIR and metrics. `modal_duration` (0..2 s) is how long after
+/// the direct sound the wave-based low band lasts; 0 leaves it out. Returns a JSON summary; buffers are fetched
 /// via the `rir_*` accessors.
 #[wasm_bindgen]
 pub fn synthesize(req_json: &str) -> String {
@@ -542,7 +545,11 @@ pub fn synthesize(req_json: &str) -> String {
             .to_string();
     }
     let crossover_freq = jf(&v, "crossover_freq", 300.0).clamp(100.0, 500.0);
-    let modal_duration = jf(&v, "modal_duration", 1.2).clamp(0.05, 2.0);
+    let modal_duration = jf(&v, "modal_duration", 1.2);
+    if !(0.0..=2.0).contains(&modal_duration) {
+        return json!({ "error": format!("modal_duration {modal_duration} s is outside 0..2") })
+            .to_string();
+    }
 
     with_engine(|e| {
         let Some(room) = &e.room else {
@@ -567,7 +574,11 @@ pub fn synthesize(req_json: &str) -> String {
         );
         let ray = ray_tracer::trace_rays(room, source, &materials, &ray_opts);
 
-        let (modal, fdtd_dt) = record_modes(room, source, listener, modal_duration, crossover_freq);
+        let (modal, fdtd_dt) = if modal_duration > 0.0 {
+            record_modes(room, source, listener, modal_duration, crossover_freq)
+        } else {
+            (Vec::new(), 1.0) // geometric response only
+        };
 
         // Long enough for the slowest band to die away, unless given.
         let longest = band_rt60_from_histogram(&ray.histogram, ray.bin_duration)
@@ -722,34 +733,30 @@ pub fn rir_binaural_r() -> Vec<f32> {
     rir_with(|r| r.binaural_r.clone()).unwrap_or_default()
 }
 
-/// Export the active RIR as a WAV. `format` ∈ {float32, pcm24, pcm16},
-/// `channels` ∈ {mono, stereo, binaural}.
+/// Export the active RIR as a WAV. `format` is `float32`, `pcm24` or `pcm16`;
+/// `channels` is `mono`, `stereo` or `binaural`. Any other name is an error, as
+/// is exporting before `synthesize`.
 #[wasm_bindgen]
-pub fn rir_wav(format: &str, channels: &str) -> Vec<u8> {
-    let fmt = WavFormat::from_str(format);
+pub fn rir_wav(format: &str, channels: &str) -> Result<Vec<u8>, String> {
+    let fmt = WavFormat::from_name(format)
+        .ok_or_else(|| format!("unknown WAV format \"{format}\": use float32, pcm24 or pcm16"))?;
     rir_with(|r| {
-        let sr = r.sample_rate as u32;
-        match channels {
-            "stereo" => {
-                let mut inter = Vec::with_capacity(r.length * 2);
-                for i in 0..r.length {
-                    inter.push(r.stereo_l[i]);
-                    inter.push(r.stereo_r[i]);
-                }
-                write_wav(&inter, sr, 2, fmt)
+        let interleave = |l: &[f32], r: &[f32]| -> Vec<f32> {
+            l.iter().zip(r).flat_map(|(a, b)| [*a, *b]).collect()
+        };
+        let (samples, count) = match channels {
+            "mono" => (r.mono.clone(), 1),
+            "stereo" => (interleave(&r.stereo_l, &r.stereo_r), 2),
+            "binaural" => (interleave(&r.binaural_l, &r.binaural_r), 2),
+            _ => {
+                return Err(format!(
+                    "unknown channels \"{channels}\": use mono, stereo or binaural"
+                ))
             }
-            "binaural" => {
-                let mut inter = Vec::with_capacity(r.length * 2);
-                for i in 0..r.length {
-                    inter.push(r.binaural_l[i]);
-                    inter.push(r.binaural_r[i]);
-                }
-                write_wav(&inter, sr, 2, fmt)
-            }
-            _ => write_wav(&r.mono, sr, 1, fmt),
-        }
+        };
+        Ok(write_wav(&samples, r.sample_rate as u32, count, fmt))
     })
-    .unwrap_or_default()
+    .unwrap_or_else(|| Err("there is no impulse response to export yet".into()))
 }
 
 /// Latest metrics JSON (set by `synthesize`).
@@ -837,7 +844,7 @@ mod tests {
         let m = rir_mono();
         assert!(m.len() > 1000);
         // WAV export produces a valid header.
-        let w = rir_wav("float32", "mono");
+        let w = rir_wav("float32", "mono").unwrap();
         assert_eq!(&w[0..4], b"RIFF");
     }
 

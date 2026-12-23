@@ -9,7 +9,7 @@ import { build_room, initSync, rir_wav, synthesize } from '../src/wasm/acoustic_
 initSync({ module: readFileSync(new URL('../src/wasm/acoustic_core_bg.wasm', import.meta.url)) });
 
 test('nothing can be exported before a response exists', () => {
-  assert.equal(rir_wav('float32', 'stereo').length, 0);
+  assert.throws(() => rir_wav('float32', 'stereo'), (e) => /no impulse response/.test(String(e)));
 });
 
 test('the default room: Sabine by hand, ray-traced decay close to it, WAV size', () => {
@@ -25,6 +25,7 @@ test('the default room: Sabine by hand, ray-traced decay close to it, WAV size',
   });
   assert.equal(m.early_reflection_count, 6 + 18 + 38);
   assert.equal(rir_wav('pcm24', 'binaural').length, 44 + m.length * 2 * 3);
+  assert.throws(() => rir_wav('16', 'stereo'), (e) => /unknown WAV format "16"/.test(String(e)));
 });
 
 test('a source outside the room is an error', () => {

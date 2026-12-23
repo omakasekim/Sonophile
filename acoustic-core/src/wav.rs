@@ -10,11 +10,13 @@ pub enum WavFormat {
 }
 
 impl WavFormat {
-    pub fn from_str(s: &str) -> WavFormat {
+    /// `float32`, `pcm24` or `pcm16`.
+    pub fn from_name(s: &str) -> Option<WavFormat> {
         match s {
-            "pcm24" => WavFormat::Pcm24,
-            "pcm16" => WavFormat::Pcm16,
-            _ => WavFormat::Float32,
+            "float32" => Some(WavFormat::Float32),
+            "pcm24" => Some(WavFormat::Pcm24),
+            "pcm16" => Some(WavFormat::Pcm16),
+            _ => None,
         }
     }
     fn bits(self) -> u16 {

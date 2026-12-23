@@ -27,8 +27,8 @@ export function fdtd_excite(req_json: string): string;
 export function fdtd_new(cfg_json: string): string;
 
 /**
- * Record the low-frequency modal response at the listener for `duration`
- * seconds after an impulse at the source, on a temporary rigid grid. The
+ * Record the low-frequency modal response at the listener from an
+ * impulse at the source until `duration` seconds after its arrival, on a temporary rigid grid. The
  * first value returned is the sample interval in seconds, the rest is the
  * recording. Empty without a room.
  */
@@ -58,8 +58,9 @@ export function rir_stereo_l(): Float32Array;
 export function rir_stereo_r(): Float32Array;
 
 /**
- * Export the active RIR as a WAV. `format` ∈ {float32, pcm24, pcm16},
- * `channels` ∈ {mono, stereo, binaural}.
+ * Export the active RIR as a WAV. `format` is `float32`, `pcm24` or `pcm16`;
+ * `channels` is `mono`, `stereo` or `binaural`. Any other name is an error, as
+ * is exporting before `synthesize`.
  */
 export function rir_wav(format: string, channels: string): Uint8Array;
 
@@ -70,7 +71,8 @@ export function room_modes_json(req_json: string): string;
 
 /**
  * Full simulation: build room (or reuse), compute early + ray + FDTD modal,
- * synthesize the RIR and metrics. Returns a JSON summary; buffers are fetched
+ * synthesize the RIR and metrics. `modal_duration` (0..2 s) is how long after
+ * the direct sound the wave-based low band lasts; 0 leaves it out. Returns a JSON summary; buffers are fetched
  * via the `rir_*` accessors.
  */
 export function synthesize(req_json: string): string;
@@ -101,7 +103,7 @@ export interface InitOutput {
     readonly rir_mono: () => [number, number];
     readonly rir_stereo_l: () => [number, number];
     readonly rir_stereo_r: () => [number, number];
-    readonly rir_wav: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly rir_wav: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly room_modes_json: (a: number, b: number) => [number, number];
     readonly synthesize: (a: number, b: number) => [number, number];
     readonly trace_rays: (a: number, b: number) => [number, number];
@@ -110,6 +112,7 @@ export interface InitOutput {
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

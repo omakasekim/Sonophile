@@ -143,12 +143,18 @@ fn resample_linear(src: &[f64], src_rate: f64, dst_rate: f64, dst_len: usize) ->
 /// tracer finds in the room. A source of strength 1 (pressure at 1 m) fills a
 /// room of volume `V` so that squared pressure arrives at `4 pi c / V` per
 /// second times the share of its energy that is still in the room.
+///
+/// The ray tracer counts energy anywhere in the room. Near the source that
+/// includes reflections of a high order before any sound can have reached the
+/// listener, so the tail starts at sample `arrival`, that of the direct path.
+#[allow(clippy::too_many_arguments)]
 fn late_tail(
     trace: &RayTraceResult,
     band_rt: &[f64; 7],
     volume: f64,
     sr: f64,
     n: usize,
+    arrival: usize,
     seed: u64,
 ) -> Vec<f64> {
     let mut rng = Rng::new(seed);
@@ -170,7 +176,7 @@ fn late_tail(
         let end = trace.late[bins - k..].iter().map(|e| e[b]).sum::<f64>() / k as f64;
         let end_pos = bins as f64 - k as f64 / 2.0 - 0.5;
         let decay = 13.815_510_558 * trace.bin_duration / band_rt[b]; // per bin; 0 if RT is infinite
-        for (i, (o, w)) in out.iter_mut().zip(&band).enumerate() {
+        for (i, (o, w)) in out.iter_mut().zip(&band).enumerate().skip(arrival) {
             let pos = i as f64 / sr / trace.bin_duration - 0.5;
             let e = if pos >= end_pos {
                 end * (-decay * (pos - end_pos)).exp()
@@ -192,7 +198,12 @@ fn late_tail(
 /// a volume-acceleration kick: in a closed room the uniform (0 Hz) mode then
 /// ramps up for the whole recording. Raw, that ramp carried more energy than
 /// the direct sound and reflections together and ended in a hard cut at
-/// `modal_duration`. So the recording is
+/// `modal_duration`. The grid also smears a sharp wavefront over a few cells,
+/// partly ahead of `distance / c`. So the recording is
+/// 0. aligned: delayed by the extra length of the direct path that comes from
+///    the height difference the 2-D grid does not know, with the smear ahead of
+///    the front summed onto the arrival sample `arrival` (this keeps its
+///    low-frequency content; the crossover then rounds it off causally),
 /// 1. high-passed at 20 Hz (LR4: four zeros at DC remove the ramp),
 /// 2. given the room's low-band decay: the 2-D grid is rigid, so on its own it
 ///    rings for ever; it supplies the modal structure, the ray-traced
@@ -215,24 +226,26 @@ fn modal_low_band(
     rt_low: f64,
     sr: f64,
     n: usize,
+    arrival: usize,
+    delay: usize,
 ) -> (Vec<f64>, Vec<f64>) {
     let src_rate = 1.0 / fdtd_dt.max(1e-9);
-    let len = ((fdtd_low.len() as f64 / src_rate) * sr)
-        .round()
-        .clamp(0.0, n as f64) as usize;
-    let mut modal = resample_linear(fdtd_low, src_rate, sr, n);
-    if len < 2 {
+    let len = ((fdtd_low.len() as f64 / src_rate * sr).round() as usize + delay).min(n);
+    if fdtd_low.is_empty() || len < arrival + 2 {
         return (vec![0.0; n], vec![1.0; n]);
     }
-    for v in modal[len..].iter_mut() {
-        *v = 0.0;
-    }
+    let mut modal = vec![0.0; delay];
+    modal.extend(resample_linear(fdtd_low, src_rate, sr, len - delay));
+    modal.resize(n, 0.0);
+    let ahead: f64 = modal[..arrival].iter().sum();
+    modal[..arrival].fill(0.0);
+    modal[arrival] += ahead;
     lr4_highpass_apply(&mut modal, 20.0, sr);
     let decay = 6.9078 / rt_low.max(0.05); // ln(1000): amplitude down 60 dB per RT60
     for (i, v) in modal[..len].iter_mut().enumerate() {
         *v *= (-decay * i as f64 / sr).exp();
     }
-    let fade = (len / 4).max(1);
+    let fade = ((len - arrival) / 4).max(1);
     let mut takeover = vec![0.0; n];
     for (k, v) in modal[len - fade..len].iter_mut().enumerate() {
         let x = (k as f64 + 0.5) / fade as f64;
@@ -271,7 +284,7 @@ fn modal_low_band(
 /// * `early`: exact specular arrivals from the image-source solver.
 /// * `trace`: ray-traced energy decay (late field).
 /// * `fdtd_low`: recorded low-frequency pressure at the listener (one sample
-///   per FDTD step, at rate `1/fdtd_dt`).
+///   per FDTD step, at rate `1/fdtd_dt`); empty = no wave-based band.
 #[allow(clippy::too_many_arguments)]
 pub fn synthesize_rir(
     room: &RoomGeometry,
@@ -288,6 +301,7 @@ pub fn synthesize_rir(
 
     // --- Direct sound + reflections: one impulse train per octave band ---
     let to_source = source.sub(listener);
+    let arrival = (to_source.len() / SPEED_OF_SOUND * sr).round() as usize;
     let mut arrivals: Vec<(f64, [f64; 7], Vec3)> = Vec::with_capacity(early.len() + 1);
     if opts.direct_visible {
         let r = to_source.len();
@@ -331,8 +345,16 @@ pub fn synthesize_rir(
     // --- Late tail (decorrelated stereo noise, per-band level and decay) ---
     let band_rt = band_rt60_from_histogram(&trace.histogram, trace.bin_duration);
     let volume = room.volume();
-    let late_a = late_tail(trace, &band_rt, volume, sr, n, opts.seed);
-    let late_b = late_tail(trace, &band_rt, volume, sr, n, opts.seed ^ 0xbf58_476d);
+    let late_a = late_tail(trace, &band_rt, volume, sr, n, arrival, opts.seed);
+    let late_b = late_tail(
+        trace,
+        &band_rt,
+        volume,
+        sr,
+        n,
+        arrival,
+        opts.seed ^ 0xbf58_476d,
+    );
 
     // --- Modal (FDTD) low band ---
     let rt_low = {
@@ -347,6 +369,7 @@ pub fn synthesize_rir(
             rts.iter().sum::<f64>() / rts.len() as f64
         }
     };
+    let on_grid = (to_source.x.hypot(to_source.y) / SPEED_OF_SOUND * sr).round() as usize;
     let (modal, takeover) = modal_low_band(
         fdtd_low,
         fdtd_dt,
@@ -356,6 +379,8 @@ pub fn synthesize_rir(
         rt_low,
         sr,
         n,
+        arrival,
+        arrival - on_grid.min(arrival),
     );
 
     // --- Crossover combine ---

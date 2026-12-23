@@ -86,7 +86,7 @@ deploy workflow builds and publishes to Pages on every push to `main`.
   normalisation, so 0 dB is the source at 1 m.
 - **Late reverberation** follows the energy the ray tracer finds in the room
   after the image-source orders, at `4 pi c / V` per second. No level or decay
-  time is assumed.
+  time is assumed. Nothing arrives before the direct path could.
 - **RT60, EDT, C50, C80** follow ISO 3382-1: measured from the direct sound,
   with a correction for the end of the response. When the response is too short
   for a value, the app says "not measurable". Responses are 0.5 to 5 s long, so
@@ -104,11 +104,13 @@ HRTF.
 
 ## How it is checked
 
-`cargo test` (69 tests) and `npm test` (51 tests) work on buffers and never open
+`cargo test` (72 tests) and `npm test` (51 tests) work on buffers and never open
 an audio device. The reference values come from outside the code:
 
 - image sources against the Allen-Berkley lattice of a shoebox (62 reflections up
   to order 3, distances equal to 1e-9 m);
+- no energy before `distance / c` (below -60 dB of the direct sound) in six
+  rooms, four absorptions, with and without the wave-based band;
 - reverberant-to-direct level against diffuse-field theory within 2.5 dB for
   absorption 0.1, 0.3 and 0.6, and decay against Eyring within 15 %;
 - in the app's default room, the ray-traced RT60 is within 10 % of Sabine in all
@@ -122,4 +124,4 @@ an audio device. The reference values come from outside the code:
 
 `synthesize` returns an error, not an estimate, for a source or listener outside
 the room, a footprint without area, a missing material or a bad sample rate.
-The WASM file is about 319 KB.
+The WASM file is about 324 KB.
