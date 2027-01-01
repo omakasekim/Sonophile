@@ -454,8 +454,12 @@ function bindUI(): void {
   });
   $('btn-stop').addEventListener('click', () => audioEngine.stopStem());
   $('btn-mic').addEventListener('click', async () => {
-    const on = await audioEngine.toggleMic();
-    $('btn-mic').classList.toggle('active', on);
+    try {
+      const on = await audioEngine.toggleMic();
+      $('btn-mic').classList.toggle('active', on);
+    } catch (err) {
+      projectStatus(`No microphone: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
   });
   $('btn-export').addEventListener('click', async () => {
     const format = $<HTMLSelectElement>('export-format').value;

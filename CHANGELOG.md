@@ -6,6 +6,9 @@ Fixed
 
 - Comparing A and B, or loading a snapshot, replaced the room being edited for
   good. It is now an undo step like every other change.
+- Two clicks on **Mic** while the browser asked for permission opened the
+  microphone twice, and one of them kept recording after it was switched off.
+  A refused microphone is now reported instead of doing nothing.
 
 ## 0.4.0 - 2026-12-24
 

@@ -3,8 +3,8 @@
 // live AnalyserNode for spectrum/oscilloscope visuals, mic input & stem playback.
 
 import type { RirBuffers } from '../physics/client';
-import { resampleResponse } from './resample';
-import { generateStem, type StemKind } from './stems';
+import { resampleResponse } from './resample.ts';
+import { generateStem, type StemKind } from './stems.ts';
 
 const WORKLET_URL = new URL('./convolution-processor.js', import.meta.url);
 
@@ -46,6 +46,7 @@ export class AudioEngine {
   private micGain: GainNode | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micStream: MediaStream | null = null;
+  private micSwitch: Promise<boolean> | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
 
   // FX nodes
@@ -270,7 +271,17 @@ export class AudioEngine {
     src.start();
   }
 
-  async toggleMic(): Promise<boolean> {
+  /**
+   * Turn the microphone on or off; resolves to whether it is on. A call while
+   * the browser still asks for permission joins the first one: a second stream
+   * would replace the first, which then could not be stopped any more.
+   */
+  toggleMic(): Promise<boolean> {
+    this.micSwitch ??= this.switchMic().finally(() => { this.micSwitch = null; });
+    return this.micSwitch;
+  }
+
+  private async switchMic(): Promise<boolean> {
     await this.ensure();
     if (this.micSource) {
       this.micSource.disconnect();

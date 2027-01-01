@@ -104,7 +104,7 @@ HRTF.
 
 ## How it is checked
 
-`cargo test` (72 tests) and `npm test` (51 tests) work on buffers and never open
+`cargo test` (72 tests) and `npm test` (55 tests) work on buffers and never open
 an audio device. The reference values come from outside the code:
 
 - image sources against the Allen-Berkley lattice of a shoebox (62 reflections up
