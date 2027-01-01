@@ -133,12 +133,6 @@ export class Store {
     return this.redoStack.length > 0;
   }
 
-  setState(next: ProjectState): void {
-    this.gesture = null;
-    this.state = next;
-    this.emit();
-  }
-
   undo(): void {
     const prev = this.undoStack.pop();
     if (!prev) return;
@@ -164,7 +158,7 @@ export class Store {
 
   loadSnapshot(slot: 'A' | 'B'): void {
     const s = slot === 'A' ? this.snapshotA : this.snapshotB;
-    if (s) this.setState(structuredClone(s));
+    if (s) this.replace(structuredClone(s));
   }
 
   toJSON(): string {

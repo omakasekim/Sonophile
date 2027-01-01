@@ -54,6 +54,29 @@ test('A/B snapshot loads and file opens reach the engine', () => {
   assert.equal(pushed.at(-1)!.width, 1.9);
 });
 
+test('loading a snapshot can be undone', () => {
+  const store = new Store();
+  store.captureSnapshot('A');
+  store.commit((s) => { s.source.x = 1; });
+  const unsaved = structuredClone(store.state);
+  store.loadSnapshot('A');
+  assert.equal(store.state.source.x, 0);
+  store.undo();
+  assert.deepEqual(store.state, unsaved, 'the room from before the comparison comes back');
+  store.redo();
+  assert.equal(store.state.source.x, 0);
+});
+
+test('a snapshot does not change with later edits', () => {
+  const store = new Store();
+  store.captureSnapshot('A');
+  store.loadSnapshot('A');
+  store.commit((s) => { s.source.x = 1; s.room.floorplan[0].x = -3; });
+  store.loadSnapshot('A');
+  assert.equal(store.state.source.x, 0);
+  assert.equal(store.state.room.floorplan[0].x, -2.5);
+});
+
 test('changes that leave the params alone do not re-post them', () => {
   const store = new Store();
   const pushed = engineSpy(store);

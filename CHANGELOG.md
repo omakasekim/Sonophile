@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Fixed
+
+- Comparing A and B, or loading a snapshot, replaced the room being edited for
+  good. It is now an undo step like every other change.
+
 ## 0.4.0 - 2026-12-24
 
 Fixed
